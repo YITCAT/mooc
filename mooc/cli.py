@@ -1,4 +1,4 @@
-"""命令行入口 + rich 终端显示（每账号一行，原地刷新）。"""
+"""命令行入口 + rich 终端显示（每账号一条，原地实时刷新、不向下堆叠）。"""
 
 from __future__ import annotations
 
@@ -10,11 +10,9 @@ import threading
 import time
 from typing import Dict, List, Optional, Union
 
-from rich import box
 from rich.console import Console as RichConsole
 from rich.live import Live
 from rich.panel import Panel
-from rich.table import Table
 from rich.text import Text
 
 from . import __version__
@@ -48,6 +46,16 @@ STATUS_ICON = {
     "密码错": "[!]",
 }
 _PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+
+
+def _progress_bar(detail: str) -> str:
+    """从详情里提取百分比，生成全 ASCII 文本进度条（GBK 终端安全）。"""
+    match = _PCT_RE.search(detail)
+    if not match:
+        return ""
+    pct = float(match.group(1))
+    filled = max(0, min(20, int(pct / 5)))
+    return f"[{'#' * filled}{'.' * (20 - filled)}] {pct:>5.1f}%"
 
 
 def _coerce(data: Union[str, AccountLine, Dict[str, str]]) -> AccountLine:
@@ -85,49 +93,36 @@ class Console:
         return Text(f"{icon} {status}", style=STATUS_STYLE.get(status, ""))
 
     def _line(self, row: AccountLine) -> Text:
+        """一个账号 = 一行：图标 学号 姓名 状态 进度条 详情。"""
         line = Text()
-        line.append(f"{row.username:<14}", style="bold")
-        line.append(f"{(row.name or row.username):<10}  ")
         line.append_text(self._status_text(row.status))
-        line.append(f"  {row.detail}", style="dim" if row.status == "刷课中" else "")
+        line.append(f" {row.username:<13}")
+        line.append(f"{(row.name or row.username):<9} ")
+        bar = _progress_bar(row.detail)
+        if bar:
+            line.append(bar + " ", style="bold blue")
+        line.append(row.detail, style="dim" if row.status == "刷课中" else "")
         return line
 
-    def _table(self) -> Table:
-        table = Table(
-            show_header=True, header_style="bold magenta", expand=True,
-            pad_edge=False, box=box.ASCII,
-        )
-        table.add_column("学号", style="bold", no_wrap=True)
-        table.add_column("姓名", no_wrap=True, max_width=10)
-        table.add_column("状态", no_wrap=True, justify="center")
-        table.add_column("进度", no_wrap=True, width=22)
-        table.add_column("详情", ratio=1, overflow="ellipsis")
-        for key in self._order:
+    def _renderable(self) -> Text:
+        """把所有活动账号拼成多行文本，交给 Live 原地刷新。"""
+        block = Text()
+        for index, key in enumerate(self._order):
             row = self._rows.get(key)
             if row is None:
                 continue
-            match = _PCT_RE.search(row.detail)
-            bar = ""
-            if match:
-                pct = float(match.group(1))
-                filled = int(pct / 5)  # 20 格文本进度条，全 ASCII
-                bar = f"[{'#' * filled}{'.' * (20 - filled)}] {pct:>5.1f}%"
-            table.add_row(
-                row.username,
-                row.name or row.username,
-                self._status_text(row.status),
-                bar,
-                row.detail,
-            )
-        return table
+            if index:
+                block.append("\n")
+            block.append_text(self._line(row))
+        return block
 
     def _ensure_live(self) -> None:
         if self._tty and self._live is None:
             self._live = Live(
-                self._table(),
+                self._renderable(),
                 console=self._rich,
                 refresh_per_second=self._refresh_per_second,
-                transient=False,
+                transient=True,  # 退出时清除临时行，不向下堆叠
                 vertical_overflow="visible",
             )
             self._live.start()
@@ -148,7 +143,7 @@ class Console:
             self._put(key, data)
             self._ensure_live()
             if self._live is not None:
-                self._live.update(self._table())
+                self._live.update(self._renderable())
 
     def update(self, key: str, data) -> None:
         with self._lock:
@@ -160,7 +155,7 @@ class Console:
                 # 节流：避免每个节点心跳都重绘整张表，减轻开销
                 if now - self._last_render >= 1.0 / self._refresh_per_second:
                     self._last_render = now
-                    self._live.update(self._table())
+                    self._live.update(self._renderable())
 
     def finish(self, key: str, data) -> None:
         """账号结束：从活动表移除；明细交给结果文件，不在屏幕打印。"""
@@ -169,7 +164,7 @@ class Console:
             if key in self._order:
                 self._order.remove(key)
             if self._live is not None:
-                self._live.update(self._table())
+                self._live.update(self._renderable())
 
     def notice(self, text: str) -> None:
         """在活动表格上方打印一行提示（Live 激活时 rich 会自动让位）。"""
