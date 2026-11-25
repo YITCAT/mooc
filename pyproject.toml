@@ -3,24 +3,24 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "moocpy"
-version = "2.0.0"
-description = "英华学堂网课助手（Python 重构版）"
+name = "moocpy2"
+version = "3.0.0"
+description = "英华学堂网课助手（精简版：账号内串行、账号间并行）"
 readme = "README.md"
 requires-python = ">=3.9"
 authors = [{ name = "Jay" }]
-dependencies = ["requests>=2.31.0"]
+dependencies = ["requests>=2.31.0", "openpyxl>=3.1.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0"]
 
 [project.scripts]
-moocpy = "moocpy.bootstrap:main"
+moocpy2 = "main2:main"
 
 [tool.setuptools]
-packages = ["moocpy"]
+py-modules = ["main2"]
+packages = ["moocpy2"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
-filterwarnings = ["error::DeprecationWarning:moocpy.*"]

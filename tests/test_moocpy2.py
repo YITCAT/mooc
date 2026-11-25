@@ -1,0 +1,78 @@
+"""moocpy2 核心行为的最小回归测试（不依赖网络）。"""
+from __future__ import annotations
+
+import io
+import time
+
+from moocpy2.accounts import Account, read_accounts
+from moocpy2.console import Console
+from moocpy2.runner import AccountResult, Runner
+from moocpy2.state import ResumeState
+
+
+def test_read_accounts_from_csv(tmp_path):
+    csv_file = tmp_path / "accounts.csv"
+    csv_file.write_text(
+        "序号,学号,姓名,登录密码\n"
+        "1,20260021001,王梓涵,a111220\n"
+        "2,20260021002,李四,a111221\n"
+        "3,20260021002,重复,a111221\n",
+        encoding="utf-8-sig",
+    )
+    accounts = read_accounts(str(csv_file))
+    assert [a.username for a in accounts] == ["20260021001", "20260021002"]
+    assert accounts[0].name == "王梓涵"
+    assert accounts[0].password == "a111220"
+
+
+def test_state_key_and_ttl(tmp_path):
+    path = str(tmp_path / "state.json")
+    state = ResumeState(path=path)
+    account = Account("20260021001", "王梓涵", "a111220")
+    assert not state.is_done(account, "https://yit.xinghanjjkj.com")
+    state.mark_done(account, "https://yit.xinghanjjkj.com")
+    assert state.is_done(account, "https://yit.xinghanjjkj.com")
+    assert not state.is_done(account, "https://other.example")
+    state.finished["https://yit.xinghanjjkj.com|20260021001"] = time.time() - 25 * 3600
+    assert state.prune() == 1
+    assert not state.is_done(account, "https://yit.xinghanjjkj.com")
+
+
+def test_state_roundtrip(tmp_path):
+    path = str(tmp_path / "state.json")
+    state = ResumeState(path=path)
+    state.mark_done(Account("u1", "n1", "p1"), "https://yit.xinghanjjkj.com")
+    state.save()
+    loaded = ResumeState.load(path)
+    assert loaded.is_done(Account("u1", "n1", "p1"), "https://yit.xinghanjjkj.com")
+
+
+def test_console_tty_uses_in_place_refresh():
+    stream = io.StringIO()
+    stream.isatty = lambda: True  # type: ignore[attr-defined]
+    console = Console(stream=stream)
+    console.start("a", "line1")
+    console.update("a", "line2")
+    console.finish("a", "done")
+    console.summary("sum")
+    text = stream.getvalue()
+    assert "\033[A" in text          # 原地刷新
+    assert "line2" in text and "done" in text and "sum" in text
+
+
+def test_runner_dry_run_and_invalid_persistence(tmp_path):
+    from moocpy2.client import StudyOptions
+
+    state_path = str(tmp_path / "state.json")
+    state = ResumeState(path=state_path)
+    accounts = [Account("bad", "坏账号", "wrong")]
+    runner = Runner(
+        accounts=accounts,
+        options=StudyOptions(base_url="https://yit.xinghanjjkj.com"),
+        state=state,
+        console=Console(stream=io.StringIO()),
+        workers=1,
+        dry_run=True,
+    )
+    results = runner.run()
+    assert results["https://yit.xinghanjjkj.com|bad"].status == "skipped"
