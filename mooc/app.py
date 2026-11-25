@@ -8,10 +8,11 @@ from __future__ import annotations
 import csv
 import json
 import os
+import signal
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -295,6 +296,20 @@ class Runner:
             handle.write("\n")
         return path
 
+    def _save_results(self) -> str:
+        """把每个账号的明细写入 result.csv —— 屏幕不再逐个打印。"""
+        path = os.path.splitext(self.state.path)[0] + ".result.csv"
+        with open(path, "w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["学号", "姓名", "状态", "节点", "完成", "跳过", "失败", "说明"])
+            for result in self.results.values():
+                writer.writerow([
+                    result.username, result.name, result.status,
+                    result.stats.nodes, result.stats.finished,
+                    result.stats.skipped, result.stats.failed, result.message,
+                ])
+        return path
+
     def _base_url(self, account: Account) -> str:
         return self.options.base_url
 
@@ -414,31 +429,72 @@ class Runner:
         """请求中断：置位停止标志，正在运行的账号会在下一个检查点退出。"""
         self.stop_event.set()
 
+    def _install_signal_handler(self) -> Optional[Any]:
+        """主线程收到 SIGINT 时只置停止标志，不抛 KeyboardInterrupt。
+
+        这样 Ctrl+C 能在任意阻塞点（登录、心跳等待、结果汇总）可靠生效，
+        避免异常打断线程池导致收尾/落盘被跳过。返回旧 handler（用于恢复）。
+        """
+        if threading.current_thread() is not threading.main_thread():
+            return None  # 工作线程里不能装信号处理器
+
+        def handler(signum, frame):
+            if self.stop_event.is_set():
+                # 第二次 Ctrl+C：立即强制退出，不再等待
+                self.console.notice("再次收到 Ctrl+C，强制退出")
+                os._exit(130)
+            self.interrupted = True
+            self.stop_event.set()
+            self.console.notice("收到 Ctrl+C，正在安全停止并保存进度…（再按一次强制退出）")
+
+        try:
+            return signal.signal(signal.SIGINT, handler)
+        except (ValueError, OSError):  # pragma: no cover - 非主线程/平台不支持
+            return None
+
     def run(self) -> Dict[str, AccountResult]:
         pending = self._prepare()
 
-        workers = max(1, self.workers) if self.workers > 0 else max(1, min(20, len(pending)))
+        workers = max(1, self.workers) if self.workers > 0 else max(1, min(32, len(pending)))
+        old_handler = self._install_signal_handler()
         try:
             if pending:
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     futures = [pool.submit(self._run_account, a) for a in pending]
+                    # 主线程循环 wait：Ctrl+C 经信号处理器置位 stop_event，
+                    # 这里立刻取消未开始的账号并给在途请求有限宽限期，避免
+                    # 一直等满 10s 心跳（登录阻塞尤其明显）。
                     try:
-                        for future in as_completed(futures):
-                            future.result()
+                        remaining = set(futures)
+                        while remaining:
+                            # 有界轮询：每 0.5s 检查一次停止标志，避免主线程
+                            # 一直阻塞在 wait 上而错过 Ctrl+C 的停止请求。
+                            done, remaining = wait(
+                                remaining, timeout=0.5, return_when=FIRST_COMPLETED
+                            )
+                            for future in done:
+                                try:
+                                    future.result()
+                                except Exception:
+                                    pass
+                            if self.stop_event.is_set():
+                                for future in remaining:
+                                    future.cancel()
+                                if remaining:
+                                    wait(remaining, timeout=5)
+                                break
                     except KeyboardInterrupt:
-                        # Ctrl+C：置停止标志让工作线程在检查点退出，再等它们收尾。
+                        # 兜底：极端情况下仍抛异常时也要置标志并触发安全收尾。
                         self.interrupted = True
                         self.stop_event.set()
-                        self.console.notice("收到 Ctrl+C，正在安全停止并保存进度…（再按一次强制退出）")
                         for future in futures:
                             future.cancel()
-                        for future in futures:
-                            try:
-                                future.result(timeout=30)
-                            except Exception:  # pragma: no cover - 收尾阶段不抛错
-                                pass
         finally:
-            # 无论正常结束、中断还是异常，收尾都执行：标记未完成账号、落盘、汇总。
+            if old_handler is not None:
+                try:
+                    signal.signal(signal.SIGINT, old_handler)
+                except (ValueError, OSError):
+                    pass
             for account in pending:
                 key = f"{self._base_url(account)}|{account.username}"
                 result = self.results.get(key)
@@ -447,21 +503,19 @@ class Runner:
                     result.status = "interrupted"
                     result.message = "未开始（已中断）"
                     self.results[key] = result
-                    self.console.finish(key, self._line(result, result.message))
 
             self.state.save()
             self.invalid_path = self._save_invalid() if self.invalid else ""
+            self.result_path = self._save_results()
             counts: Dict[str, int] = {}
             for result in self.results.values():
                 counts[result.status] = counts.get(result.status, 0) + 1
             summary = "  ".join(f"{k}={v}" for k, v in sorted(counts.items()))
             if self.interrupted:
                 summary = "已中断  " + summary
-            self.console.summary(f"总计 {len(self.results)} 账号: {summary}")
+            self.console.summary(f"总计 {len(self.results)} 账号: {summary}  明细: {self.result_path}")
         return self.results
 
-
-__all__ = ["Runner", "Console", "AccountResult"]
 
 __all__ = [
     "Account", "read_accounts", "DEFAULT_ACCOUNTS_FILE",

@@ -48,21 +48,24 @@ def test_state_roundtrip(tmp_path):
     assert loaded.is_done(Account("u1", "n1", "p1"), "https://yit.xinghanjjkj.com")
 
 
-def test_console_structured_output():
-    """rich 控制台接受结构化数据、兼容旧字符串，且能输出终态行与汇总。"""
-    from mooc.cli import AccountLine
+def test_console_only_active_rows_and_summary():
+    """终端只保留正在并行的账号；结束后移出表格，只在屏幕输出汇总。"""
+    from mooc.cli import AccountLine, _coerce
 
     stream = io.StringIO()
     console = Console(stream=stream)
     console.start("a", AccountLine("20260021001", "王梓涵", "刷课中", "10% 已完成"))
     console.update("a", AccountLine("20260021001", "王梓涵", "刷课中", "60% 已完成"))
-    console.update("b", "20260021002 李四 等待")  # 旧字符串兼容
+    assert "a" in console._rows  # 活动列表中
     console.finish("a", AccountLine("20260021001", "王梓涵", "完成", "12/12 节点"))
+    assert "a" not in console._rows  # 结束后立刻移出，不再占用屏幕
     console.summary("总计 2 账号: done=1 waiting=1")
     text = stream.getvalue()
-    assert "20260021001" in text
-    assert "完成" in text
     assert "总计 2 账号" in text
+    # 明细（如「12/12 节点」）不再打印到屏幕
+    assert "12/12" not in text
+    # 旧字符串仍可兼容解析
+    assert _coerce("20260021002 李四 等待").username == "20260021002"
 
 
 def test_cli_short_options_and_aliases(tmp_path):
@@ -96,6 +99,8 @@ def test_runner_dry_run_and_invalid_persistence(tmp_path):
     )
     results = runner.run()
     assert results["https://yit.xinghanjjkj.com|bad"].status == "skipped"
+    # 每个账号的明细写入结果文件（屏幕不再逐个打印）
+    assert os.path.exists(runner.result_path)
 
 
 def test_ctrl_c_marks_interrupted_and_saves_state(tmp_path):

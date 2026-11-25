@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import threading
+import time
 from typing import Dict, List, Optional, Union
 
 from rich import box
@@ -71,9 +72,11 @@ class Console:
         self._tty = bool(self._rich.is_terminal)
         self._lock = threading.RLock()
         self._order: List[str] = []
+        # 只保存正在并行运行的账号；完成/失败/跳过的一律移出表格。
         self._rows: Dict[str, AccountLine] = {}
         self._live: Optional[Live] = None
         self._refresh_per_second = refresh_per_second
+        self._last_render = 0.0  # 非 TTY 下节流，避免每个节点都刷一行
 
     # ---------- 渲染 ----------
     @staticmethod
@@ -137,6 +140,9 @@ class Console:
         return row
 
     # ---------- 对外接口（runner 调用） ----------
+    # 设计：终端只显示「当前正在并行运行」的账号；完成/失败/跳过的一律从
+    # 表格移除，不再永久打印。逐个账号的明细写入结果文件，屏幕只在结束时
+    # 输出一行总数汇总。这样屏幕上永远只有 <= workers 个学生。
     def start(self, key: str, data) -> None:
         with self._lock:
             self._put(key, data)
@@ -146,16 +152,19 @@ class Console:
 
     def update(self, key: str, data) -> None:
         with self._lock:
-            row = self._put(key, data)
+            if key not in self._rows:
+                return  # 不在活动列表里的账号不显示（已完成/未开始）
+            self._put(key, data)
             if self._live is not None:
-                self._live.update(self._table())
-            else:
-                self._rich.print(self._line(row))
+                now = time.monotonic()
+                # 节流：避免每个节点心跳都重绘整张表，减轻开销
+                if now - self._last_render >= 1.0 / self._refresh_per_second:
+                    self._last_render = now
+                    self._live.update(self._table())
 
     def finish(self, key: str, data) -> None:
+        """账号结束：从活动表移除；明细交给结果文件，不在屏幕打印。"""
         with self._lock:
-            row = self._put(key, data)
-            self._rich.print(self._line(row))
             self._rows.pop(key, None)
             if key in self._order:
                 self._order.remove(key)

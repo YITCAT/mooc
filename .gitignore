@@ -21,6 +21,8 @@ sessions/
 
 # 断点续传状态（含学号）
 .moocpy-state.json
+.moocpy-state.*.json
+.moocpy-state.*.csv
 
 # 密钥与环境变量
 .env
