@@ -1,4 +1,4 @@
-# 英华学堂网课助手（精简版 moocpy2）
+# 英华学堂网课助手（精简版 mooc）
 
 用 Python 重写的英华学堂刷课工具：**只处理视频节点**，试题/作业/考试一律跳过。
 
@@ -48,19 +48,19 @@ source .venv/bin/activate && pip install -r requirements.txt
 
 ```bash
 # 全部账号开刷（默认最多 20 个账号并行）
-python main2.py
+python main.py
 
 # 指定并行账号数（账号内始终单线程）
-python main2.py -w 30
+python main.py -w 30
 
 # 优先刷指定学号（逗号或中文逗号分隔）
-python main2.py -l 20260021001,20260021002
+python main.py -l 20260021001,20260021002
 
 # 只列账号，不登录不刷课
-python main2.py -d
+python main.py -d
 
 # 换账号表 + 自定义节奏（短选项组合）
-python main2.py -f 名单.csv -w 10 -i 8 -t 10
+python main.py -f 名单.csv -w 10 -i 8 -t 10
 ```
 
 Windows 用户也可以直接双击 `scripts/run.bat`。
@@ -82,7 +82,7 @@ Windows 用户也可以直接双击 `scripts/run.bat`。
 | `-d` | `--dry-run` / `--试运行` | 只列账号，不登录不刷课 |
 | `-V` | `--version` | 显示版本号并退出 |
 
-`python main2.py -h` 可查看完整帮助。
+`python main.py -h` 可查看完整帮助。
 
 ## 断点续传与失败记录
 

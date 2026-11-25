@@ -1,18 +1,21 @@
-"""调度：一个账号一个线程，账号内课程/节点串行；每个账号一行原地刷新。"""
+"""应用编排：账号读取 + 断点状态 + 调度。
+
+一个账号 = 一个线程；账号内课程与节点全部串行，账号之间并行。
+"""
 
 from __future__ import annotations
 
+import csv
 import json
 import os
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from .accounts import Account
-from .console import AccountLine, Console
-from .client import (
+from .core import (
     ApiError,
     Course,
     InvalidCredentialsError,
@@ -21,7 +24,225 @@ from .client import (
     StudyStats,
     YingHua,
 )
-from .state import ResumeState
+
+
+@dataclass
+class AccountLine:
+    """终端一行所需的结构化数据（由 Runner 产生、Console 渲染）。"""
+
+    username: str
+    name: str
+    status: str
+    detail: str = ""
+
+
+DEFAULT_ACCOUNTS_FILE = "账号密码.xlsx"
+
+_USERNAME_ALIASES = ("学号", "账号", "用户名", "username", "user", "编号")
+_NAME_ALIASES = ("姓名", "名字", "name")
+_PASSWORD_ALIASES = ("登录密码", "密码", "password", "pwd")
+
+
+@dataclass(frozen=True)
+class Account:
+    username: str
+    name: str
+    password: str
+
+    @property
+    def display(self) -> str:
+        return self.name or self.username
+
+
+def _norm(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def _find_column(header: Sequence[str], aliases: Sequence[str]) -> Optional[int]:
+    for index, cell in enumerate(header):
+        text = _norm(cell)
+        if text in aliases:
+            return index
+    for index, cell in enumerate(header):
+        text = _norm(cell)
+        if any(alias in text for alias in aliases):
+            return index
+    return None
+
+
+def _rows_from_csv(path: str) -> List[List[object]]:
+    last_error: Optional[Exception] = None
+    for encoding in ("utf-8-sig", "gbk", "utf-8"):
+        try:
+            with open(path, "r", encoding=encoding, newline="") as handle:
+                return [list(row) for row in csv.reader(handle)]
+        except (UnicodeError, OSError) as exc:
+            last_error = exc
+    raise ValueError(f"无法以 UTF-8/GBK 读取 CSV: {last_error}")
+
+
+def _rows_from_xlsx(path: str) -> List[List[object]]:
+    try:
+        from openpyxl import load_workbook
+    except ImportError as exc:  # pragma: no cover - 依赖缺失时给出明确提示
+        raise ValueError("读取 xlsx 需要 openpyxl，请先 pip install openpyxl") from exc
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    try:
+        sheet = workbook.active
+        if sheet is None:
+            raise ValueError("xlsx 没有可读取的工作表")
+        return [list(row) for row in sheet.iter_rows(values_only=True)]
+    finally:
+        workbook.close()
+
+
+def read_accounts(path: str = DEFAULT_ACCOUNTS_FILE) -> List[Account]:
+    """从 xlsx（或 csv）读取账号，返回去重后的账号列表。"""
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"找不到账号文件: {path}")
+
+    rows = _rows_from_xlsx(path) if path.lower().endswith((".xlsx", ".xlsm")) else _rows_from_csv(path)
+    if len(rows) < 2:
+        raise ValueError(f"账号文件没有数据行: {path}")
+
+    header = [_norm(cell) for cell in rows[0]]
+    username_col = _find_column(header, _USERNAME_ALIASES)
+    name_col = _find_column(header, _NAME_ALIASES)
+    password_col = _find_column(header, _PASSWORD_ALIASES)
+
+    if username_col is None:
+        raise ValueError(f"账号文件缺少学号/用户名列，表头为: {header}")
+    if password_col is None:
+        raise ValueError(f"账号文件缺少登录密码列，表头为: {header}")
+
+    accounts: List[Account] = []
+    seen = set()
+    for row in rows[1:]:
+        def cell(index: Optional[int]) -> str:
+            return _norm(row[index]) if index is not None and index < len(row) else ""
+
+        username = cell(username_col)
+        password = cell(password_col)
+        if not username or not password:
+            continue
+        if username in seen:
+            continue
+        seen.add(username)
+        accounts.append(Account(username=username, name=cell(name_col), password=password))
+
+    if not accounts:
+        raise ValueError(f"账号文件没有有效账号: {path}")
+    return accounts
+
+
+__all__ = ["Account", "read_accounts", "DEFAULT_ACCOUNTS_FILE"]
+
+
+DEFAULT_STATE_FILE = ".moocpy-state.json"
+TTL_SECONDS = 24 * 60 * 60
+VERSION = 1
+
+
+@dataclass
+class ResumeState:
+    finished: Dict[str, float] = field(default_factory=dict)
+    path: str = DEFAULT_STATE_FILE
+
+    @staticmethod
+    def key(account: Any, base_url: str = "") -> str:
+        value = getattr(account, "base_url", "") or base_url
+        return f"{value}|{getattr(account, 'username', '')}"
+
+    @classmethod
+    def load(cls, path: str = DEFAULT_STATE_FILE) -> "ResumeState":
+        state = cls(path=path)
+        if not os.path.isfile(path):
+            return state
+        try:
+            with open(path, "r", encoding="utf-8-sig") as handle:
+                payload: Any = json.load(handle)
+        except (OSError, ValueError, UnicodeError):
+            return state
+        if not isinstance(payload, dict):
+            return state
+        accounts = payload.get("accounts")
+        if isinstance(accounts, Mapping):
+            for key, value in accounts.items():
+                try:
+                    stamp = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if stamp > 0:
+                    state.finished[str(key)] = stamp
+        return state
+
+    def is_done(self, account: Any, base_url: str = "") -> bool:
+        stamp = self.finished.get(self.key(account, base_url))
+        return stamp is not None and (time.time() - stamp) < TTL_SECONDS
+
+    def mark_done(self, account: Any, base_url: str = "") -> bool:
+        key = self.key(account, base_url)
+        now = time.time()
+        old = self.finished.get(key)
+        if old is not None and now - old < TTL_SECONDS:
+            return False
+        self.finished[key] = now
+        return True
+
+    def prune(self) -> int:
+        now = time.time()
+        expired = [key for key, stamp in self.finished.items() if now - stamp >= TTL_SECONDS]
+        for key in expired:
+            del self.finished[key]
+        return len(expired)
+
+    def save(self) -> None:
+        directory = os.path.dirname(os.path.abspath(self.path)) or "."
+        try:
+            mode = os.stat(self.path).st_mode & 0o777
+        except OSError:
+            mode = 0o644
+        fd, tmp = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {"version": VERSION, "accounts": self.finished},
+                    handle,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.chmod(tmp, mode)
+            except OSError:  # pragma: no cover
+                pass
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+
+__all__ = ["ResumeState", "DEFAULT_STATE_FILE", "TTL_SECONDS"]
+
+
+from .core import (
+    ApiError,
+    Course,
+    InvalidCredentialsError,
+    NetworkError,
+    StudyOptions,
+    StudyStats,
+    YingHua,
+)
 
 
 @dataclass
@@ -241,3 +462,9 @@ class Runner:
 
 
 __all__ = ["Runner", "Console", "AccountResult"]
+
+__all__ = [
+    "Account", "read_accounts", "DEFAULT_ACCOUNTS_FILE",
+    "ResumeState", "DEFAULT_STATE_FILE", "TTL_SECONDS",
+    "Runner", "AccountResult", "AccountLine",
+]

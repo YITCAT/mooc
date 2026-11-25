@@ -1,0 +1,147 @@
+"""mooc 核心行为的最小回归测试（不依赖网络）。"""
+from __future__ import annotations
+
+import io
+import os
+import time
+
+from mooc.app import Account, read_accounts
+from mooc.cli import Console
+from mooc.app import AccountResult, Runner
+from mooc.app import ResumeState
+
+
+def test_read_accounts_from_csv(tmp_path):
+    csv_file = tmp_path / "accounts.csv"
+    csv_file.write_text(
+        "序号,学号,姓名,登录密码\n"
+        "1,20260021001,王梓涵,a111220\n"
+        "2,20260021002,李四,a111221\n"
+        "3,20260021002,重复,a111221\n",
+        encoding="utf-8-sig",
+    )
+    accounts = read_accounts(str(csv_file))
+    assert [a.username for a in accounts] == ["20260021001", "20260021002"]
+    assert accounts[0].name == "王梓涵"
+    assert accounts[0].password == "a111220"
+
+
+def test_state_key_and_ttl(tmp_path):
+    path = str(tmp_path / "state.json")
+    state = ResumeState(path=path)
+    account = Account("20260021001", "王梓涵", "a111220")
+    assert not state.is_done(account, "https://yit.xinghanjjkj.com")
+    state.mark_done(account, "https://yit.xinghanjjkj.com")
+    assert state.is_done(account, "https://yit.xinghanjjkj.com")
+    assert not state.is_done(account, "https://other.example")
+    state.finished["https://yit.xinghanjjkj.com|20260021001"] = time.time() - 25 * 3600
+    assert state.prune() == 1
+    assert not state.is_done(account, "https://yit.xinghanjjkj.com")
+
+
+def test_state_roundtrip(tmp_path):
+    path = str(tmp_path / "state.json")
+    state = ResumeState(path=path)
+    state.mark_done(Account("u1", "n1", "p1"), "https://yit.xinghanjjkj.com")
+    state.save()
+    loaded = ResumeState.load(path)
+    assert loaded.is_done(Account("u1", "n1", "p1"), "https://yit.xinghanjjkj.com")
+
+
+def test_console_structured_output():
+    """rich 控制台接受结构化数据、兼容旧字符串，且能输出终态行与汇总。"""
+    from mooc.cli import AccountLine
+
+    stream = io.StringIO()
+    console = Console(stream=stream)
+    console.start("a", AccountLine("20260021001", "王梓涵", "刷课中", "10% 已完成"))
+    console.update("a", AccountLine("20260021001", "王梓涵", "刷课中", "60% 已完成"))
+    console.update("b", "20260021002 李四 等待")  # 旧字符串兼容
+    console.finish("a", AccountLine("20260021001", "王梓涵", "完成", "12/12 节点"))
+    console.summary("总计 2 账号: done=1 waiting=1")
+    text = stream.getvalue()
+    assert "20260021001" in text
+    assert "完成" in text
+    assert "总计 2 账号" in text
+
+
+def test_cli_short_options_and_aliases(tmp_path):
+    """短选项为主，长选项与中文别名保持兼容。"""
+    from mooc.cli import build_parser
+
+    parser = build_parser()
+    short = parser.parse_args(["-w", "5", "-l", "a,b", "-d"])
+    assert (short.workers, short.whitelist, short.dry_run) == (5, "a,b", True)
+
+    long = parser.parse_args(["--workers", "3", "--whitelist", "c", "--dry-run"])
+    assert (long.workers, long.whitelist, long.dry_run) == (3, "c", True)
+
+    chinese = parser.parse_args(["--并行", "2", "--白名单", "d", "--试运行"])
+    assert (chinese.workers, chinese.whitelist, chinese.dry_run) == (2, "d", True)
+
+
+def test_runner_dry_run_and_invalid_persistence(tmp_path):
+    from mooc.core import StudyOptions
+
+    state_path = str(tmp_path / "state.json")
+    state = ResumeState(path=state_path)
+    accounts = [Account("bad", "坏账号", "wrong")]
+    runner = Runner(
+        accounts=accounts,
+        options=StudyOptions(base_url="https://yit.xinghanjjkj.com"),
+        state=state,
+        console=Console(stream=io.StringIO()),
+        workers=1,
+        dry_run=True,
+    )
+    results = runner.run()
+    assert results["https://yit.xinghanjjkj.com|bad"].status == "skipped"
+
+
+def test_ctrl_c_marks_interrupted_and_saves_state(tmp_path):
+    """模拟 Ctrl+C：请停止后账号标记为已中断，且不会被误记入断点完成。"""
+    import threading
+    from unittest.mock import patch
+
+    from mooc.core import StudyOptions
+
+    state_path = str(tmp_path / "state.json")
+    state = ResumeState(path=state_path)
+    account = Account("u1", "甲", "p1")
+    stop = threading.Event()
+    runner = Runner(
+        accounts=[account],
+        options=StudyOptions(base_url="https://x"),
+        state=state,
+        console=Console(stream=io.StringIO()),
+        workers=1,
+        stop_event=stop,
+    )
+
+    # 模拟一个正在刷课的客户端：login 正常，但 study_course 因停止标志返回未完成
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def login(self):
+            pass
+
+        def get_courses(self):
+            course = type("C", (), {"closed": False, "finished": False, "id": 1})()
+            return [course]
+
+        def study_course(self, course):
+            return __import__("mooc.core", fromlist=["StudyStats"]).StudyStats(0, 0, 0, 0)
+
+        def close(self):
+            pass
+
+    # 预置停止标志，模拟账号跑到检查点时收到中断
+    stop.set()
+    with patch("mooc.app.YingHua", FakeClient):
+        results = runner.run()
+
+    res = results["https://x|u1"]
+    assert res.status == "interrupted"
+    assert not state.is_done(account, "https://x")  # 中断账号绝不能记入完成
+    assert os.path.exists(state_path)  # 进度正常落盘

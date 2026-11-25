@@ -26,9 +26,9 @@ jobs:
           mkdir -p release
           cp dist/*.whl dist/*.tar.gz release/
           cp README.md release/
-          tar -czf "moocpy2_${GITHUB_REF_NAME}_source.tar.gz" main2.py moocpy2 tests \
+          tar -czf "mooc_${GITHUB_REF_NAME}_source.tar.gz" main.py mooc tests \
             requirements.txt requirements-dev.txt pyproject.toml README.md
-          mv "moocpy2_${GITHUB_REF_NAME}_source.tar.gz" release/
+          mv "mooc_${GITHUB_REF_NAME}_source.tar.gz" release/
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
