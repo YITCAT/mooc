@@ -47,17 +47,21 @@ def test_state_roundtrip(tmp_path):
     assert loaded.is_done(Account("u1", "n1", "p1"), "https://yit.xinghanjjkj.com")
 
 
-def test_console_tty_uses_in_place_refresh():
+def test_console_structured_output():
+    """rich 控制台接受结构化数据、兼容旧字符串，且能输出终态行与汇总。"""
+    from moocpy2.console import AccountLine
+
     stream = io.StringIO()
-    stream.isatty = lambda: True  # type: ignore[attr-defined]
     console = Console(stream=stream)
-    console.start("a", "line1")
-    console.update("a", "line2")
-    console.finish("a", "done")
-    console.summary("sum")
+    console.start("a", AccountLine("20260021001", "王梓涵", "刷课中", "10% 已完成"))
+    console.update("a", AccountLine("20260021001", "王梓涵", "刷课中", "60% 已完成"))
+    console.update("b", "20260021002 李四 等待")  # 旧字符串兼容
+    console.finish("a", AccountLine("20260021001", "王梓涵", "完成", "12/12 节点"))
+    console.summary("总计 2 账号: done=1 waiting=1")
     text = stream.getvalue()
-    assert "\033[A" in text          # 原地刷新
-    assert "line2" in text and "done" in text and "sum" in text
+    assert "20260021001" in text
+    assert "完成" in text
+    assert "总计 2 账号" in text
 
 
 def test_cli_short_options_and_aliases(tmp_path):

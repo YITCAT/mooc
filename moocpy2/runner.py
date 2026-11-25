@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence
 
 from .accounts import Account
-from .console import Console
+from .console import AccountLine, Console
 from .client import (
     ApiError,
     Course,
@@ -95,30 +95,34 @@ class Runner:
             pending.append(account)
         return pending
 
-    def _render(self, key: str, result: AccountResult, note: str = "") -> None:
-        label = result.name or result.username
-        status = {
+    @staticmethod
+    def _status_label(status: str) -> str:
+        return {
             "pending": "等待", "running": "刷课中", "done": "完成",
             "skipped": "跳过", "failed": "失败", "bad-login": "密码错",
-        }.get(result.status, result.status)
-        detail = note or result.message
-        result.line = f"{result.username:<14} {label:<8} {status:<6} {detail}"
-        self.console.update(key, result.line)
+        }.get(status, status)
+
+    def _line(self, result: AccountResult, detail: str) -> AccountLine:
+        status = self._status_label(result.status)
+        result.line = f"{result.username:<14} {result.name or result.username:<10} {status:<6} {detail}"
+        return AccountLine(
+            username=result.username,
+            name=result.name,
+            status=status,
+            detail=detail,
+        )
+
+    def _render(self, key: str, result: AccountResult, note: str = "") -> None:
+        self.console.update(key, self._line(result, note or result.message))
 
     def _finish(self, key: str, result: AccountResult) -> None:
-        label = result.name or result.username
-        status = {
-            "pending": "等待", "running": "刷课中", "done": "完成",
-            "skipped": "跳过", "failed": "失败", "bad-login": "密码错",
-        }.get(result.status, result.status)
-        result.line = f"{result.username:<14} {label:<8} {status:<6} {result.message}"
-        self.console.finish(key, result.line)
+        self.console.finish(key, self._line(result, result.message))
 
     def _run_account(self, account: Account) -> None:
         key = f"{self._base_url(account)}|{account.username}"
         result = self.results.get(key) or AccountResult(account.username, account.name)
         self.results[key] = result
-        self.console.start(key, f"{account.username:<14} {account.name or account.username:<8} {'等待':<6}")
+        self.console.start(key, AccountLine(account.username, account.name, "等待"))
 
         if self.dry_run:
             result.status = "skipped"
