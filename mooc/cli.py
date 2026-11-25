@@ -1,14 +1,25 @@
-"""命令行入口 + 终端显示（ANSI 光标控制，每账号一条，原地刷新不堆叠）。"""
+"""命令行入口 + 终端显示（tqdm 进度条 + ANSI 光标控制，严格原地刷新）。
+
+- 每个正在并行的账号一条 tqdm 进度条，完成即移出，不堆叠、不留痕。
+- 顶部一条总进度条（已完成账号数 / 总数，带速率与 ETA）。
+- 刷新由 tqdm 负责计数/速率/ETA，绘制由本模块用 ANSI 光标上移 + 清行统一完成，
+  在 VS Code 等集成终端里也能保证「原位置刷新」。
+- 输出被重定向（非 TTY）时自动降级为普通日志，不写任何控制字符。
+"""
 
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import re
+import shutil
 import sys
 import threading
 import time
-from typing import Dict, List, Union
+from typing import Dict, List, Optional, Union
+
+from tqdm import tqdm as _Tqdm
 
 from . import __version__
 from .app import (
@@ -22,17 +33,16 @@ from .app import (
 from .core import StudyOptions
 
 
-# ANSI 颜色码（仅色彩，不含光标控制；不依赖任何第三方终端库）。
-# 全部使用 ASCII 图标，保证 GBK 终端也不会 UnicodeEncodeError。
-_COLOR = {
-    "等待": "\033[2m",       # 暗
-    "刷课中": "\033[96m",    # 亮青
-    "完成": "\033[92m",      # 亮绿
-    "跳过": "\033[93m",      # 亮黄
-    "失败": "\033[91m",      # 亮红
-    "密码错": "\033[91m",
+# 状态 → tqdm 颜色（tqdm.Bar.COLOURS 支持的名字）
+_STATUS_COLOR = {
+    "等待": "white",
+    "刷课中": "cyan",
+    "完成": "green",
+    "跳过": "yellow",
+    "失败": "red",
+    "密码错": "red",
+    "已中断": "yellow",
 }
-_RESET = "\033[0m"
 STATUS_ICON = {
     "等待": "[.]",
     "刷课中": "[>]",
@@ -41,16 +51,23 @@ STATUS_ICON = {
     "失败": "[x]",
     "密码错": "[!]",
 }
+# tqdm 的 ascii 字符集：charset[0] 为空心、charset[-1] 为实心。
+# 用 "-=" 得到彩色虚线条 "====-----"，且全是 GBK 可编码的 ASCII 字符。
+_BAR_CHARSET = "-="
 _PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_NODES_RE = re.compile(r"(?:节点\s*)?(\d+)\s*/\s*(\d+)\s*(?:节点)?")
+_RETRY_RE = re.compile(r"重试\s*(\d+)\s*次")
+_NODE_NAME_RE = re.compile(r"\[([^\]]+)\]")
+_ANSI_RE = re.compile(r"\033\[[0-9;?]*[ -/]*[@-~]")
 
-# ANSI 光标控制：\033[K 清到行尾；\033[{n}A 上移 n 行
+# ANSI 光标控制（严格原地刷新）
 _EL = "\033[K"
 _UP = "\033[{}A"
 _HIDE_CURSOR = "\033[?25l"
 _SHOW_CURSOR = "\033[?25h"
 _BOLD = "\033[1m"
 _WHITE = "\033[97m"
-_ANSI_RE = re.compile(r"\033\[[0-9;?]*[ -/]*[@-~]")
+_RESET = "\033[0m"
 
 # YITCAT 大字（pyfiglet standard 字体，逐行喷出、逐字母弹出）
 _YITCAT_ART = [
@@ -58,11 +75,8 @@ _YITCAT_ART = [
     r"\ \ / /_ _|_   _/ ___|  / \|_   _|",
     r" \ V / | |  | || |     / _ \ | |",
     r"  | |  | |  | || |___ / ___ \| |",
-    r"  |_| |___| |_| \____/_/   \_\_|",
+    r"  |_| |___| |_| \____/_/   \_\__|",
 ]
-_BAR_CELLS = 30
-_BAR_FULL = "●"   # GBK 可编码
-_BAR_EMPTY = "◇"  # GBK 可编码
 
 
 def _visible_len(text: str) -> int:
@@ -75,7 +89,7 @@ def _rgb(color: str) -> str:
 
 
 def _rainbow(t: float) -> tuple[int, int, int]:
-    """HSV 彩虹：t∈[0,1] 映射到 RGB，沿进度条铺开形成循环渐变。"""
+    """HSV 彩虹：t∈[0,1] 映射到 RGB。"""
     h = (t * 6.0) % 6.0
     i = int(h)
     f = h - i
@@ -86,7 +100,7 @@ def _rainbow(t: float) -> tuple[int, int, int]:
 
 
 def _cyan_blue(t: float) -> tuple[int, int, int]:
-    """启动动画的青蓝渐变：从亮青 (0,255,255) 到深蓝 (40,90,255)。"""
+    """启动动画的青蓝渐变：从亮青到深蓝。"""
     return (int(40 * t), int(255 - 165 * t), 255)
 
 
@@ -151,22 +165,6 @@ def play_startup_animation(stream=None, version: str = __version__, duration: fl
     # 动画画面保留在屏幕上，不清除、不回卷，进度直接显示在下方。
 
 
-def _progress_bar(detail: str) -> str:
-    """从详情提取百分比，生成 30 格圆点/菱形彩虹进度条（GBK 安全）。"""
-    match = _PCT_RE.search(detail)
-    if not match:
-        return ""
-    pct = max(0.0, min(100.0, float(match.group(1))))
-    filled = int(round(pct / 100.0 * _BAR_CELLS))
-    cells = []
-    for i in range(_BAR_CELLS):
-        if i < filled:
-            cells.append(_rgb(_rainbow(i / _BAR_CELLS)) + _BAR_FULL)
-        else:
-            cells.append(_BAR_EMPTY)
-    return "".join(cells) + _RESET + f" {pct:>5.1f}%"
-
-
 def _coerce(data: Union[str, AccountLine, Dict[str, str]]) -> AccountLine:
     if isinstance(data, AccountLine):
         return data
@@ -183,65 +181,127 @@ def _coerce(data: Union[str, AccountLine, Dict[str, str]]) -> AccountLine:
     return AccountLine(parts[0], parts[1], parts[2], parts[3])
 
 
-class Console:
-    """用 ANSI 转义自己控制光标，实现「每账号一行、原地刷新、绝不堆叠」。
+class _Bar(_Tqdm):
+    """tqdm 子类：负责计数、速率、ETA 与格式化，但不自己写终端。
 
-    不再依赖 rich Live（它在部分 VS Code 终端下无法正确把光标移回原行，
-    导致每次刷新另起一行）。原理：每次重绘先把光标上移到活动区首行，
-    逐行 \033[K 清行后重写；行数变化时清掉多余的行。
+    真正的绘制交给 Console._redraw，用 ANSI 光标上移 + 清行统一完成，
+    避免 tqdm 自带的 moveto 在部分集成终端里错位。
     """
 
-    def __init__(self, stream=None, refresh_per_second: float = 4.0) -> None:
+    def __init__(self, **kwargs):
+        kwargs.setdefault("file", io.StringIO())  # 丢弃 tqdm 自己的输出
+        kwargs.setdefault("leave", False)
+        super().__init__(**kwargs)
+
+    def display(self, msg=None, pos=None):  # noqa: D102 - 故意不写终端
+        return True
+
+
+class Console:
+    """tqdm 进度条 + ANSI 严格原地刷新。
+
+    - 顶部一条总进度条，下面每个正在并行的账号一条独立 tqdm 条。
+    - 账号完成/失败立即移出活动区（leave=False），明细写结果文件，屏幕不留痕。
+    - 非 TTY 自动降级为普通日志：不输出任何 ANSI 控制字符。
+    """
+
+    def __init__(self, stream=None, total: int = 0, mininterval: float = 1.0) -> None:
         self._stream = stream or sys.stdout
         self._tty = getattr(self._stream, "isatty", lambda: False)()
         self._lock = threading.RLock()
         self._order: List[str] = []
         self._rows: Dict[str, AccountLine] = {}
+        self._bars: Dict[str, _Bar] = {}
         self._printed = 0  # 当前屏幕上活动区占用的行数
         self._cursor_hidden = False
-        self._refresh_per_second = refresh_per_second
-        self._last_render = 0.0
+        self._mininterval = max(0.0, float(mininterval))
+        self._overall_total = max(0, int(total))
+        self._overall: Optional[_Bar] = None
+        self._done_count = 0
+        if self._overall_total:
+            self._overall = self._new_bar(
+                total=self._overall_total, unit="人", desc="总进度", colour="green"
+            )
 
     # ---------- 基础输出 ----------
     def _write(self, text: str) -> None:
         self._stream.write(text)
         self._stream.flush()
 
+    def _log_line(self, text: str) -> None:
+        """非 TTY 下覆盖当前物理行（用空格擦除，绝不用 ANSI 控制字符）。"""
+        self._write("\r" + " " * self._width() + "\r" + text.replace("\n", " "))
+
     @staticmethod
     def _width() -> int:
         try:
-            import shutil
             return shutil.get_terminal_size((100, 24)).columns
         except Exception:
             return 100
 
-    def _line(self, row: AccountLine) -> str:
-        """一个账号 = 一行：图标 状态 学号 姓名 进度条 详情（带 ANSI 颜色）。"""
+    def _colour(self, row: AccountLine) -> Optional[str]:
+        return _STATUS_COLOR.get(row.status, "cyan") if self._tty else None
+
+    def _new_bar(self, *, total: int, unit: str, desc: str, colour: Optional[str]) -> _Bar:
+        return _Bar(
+            total=total, unit=unit, desc=desc, colour=colour,
+            ascii=_BAR_CHARSET, mininterval=self._mininterval,
+            ncols=self._width(), miniters=1,
+        )
+
+    @staticmethod
+    def _desc(row: AccountLine) -> str:
         icon = STATUS_ICON.get(row.status, ".")
-        color = _COLOR.get(row.status, "")
-        head = f"{icon} {row.status}"
-        bar = _progress_bar(row.detail)
-        # 有进度条时，详情里的百分比已由进度条呈现，去掉以免重复
-        detail = _PCT_RE.sub("", row.detail).strip() if bar else row.detail
-        prefix = f"{color}{head}{_RESET} {row.username:<13}{(row.name or row.username):<9} "
-        bar_text = (bar + " ") if bar else ""
-        text = prefix + bar_text + detail
-        # 按「可见宽度」截断到终端宽度（ANSI 色码不计入），超长换行会破坏行数计算
-        width = self._width()
-        if width > 20 and _visible_len(text) > width:
-            # 保留状态、学号、姓名与进度条，只截断末尾详情，颜色不丢失
-            room = width - 1 - _visible_len(prefix + bar_text)
-            text = prefix + bar_text + detail[: max(room, 0)]
+        return f"{icon}{row.username} {(row.name or row.username)}"
+
+    @staticmethod
+    def _postfix(row: AccountLine) -> str:
+        """学号+姓名由 desc 承担；这里放课程/节点、重试、状态详情。"""
+        detail = row.detail.strip()
+        parts: List[str] = []
+        node = _NODE_NAME_RE.match(detail)
+        if node:
+            parts.append(node.group(1))
+        nodes = _NODES_RE.search(detail)
+        if nodes:
+            parts.append(f"节点 {nodes.group(1)}/{nodes.group(2)}")
+        retry = _RETRY_RE.search(detail)
+        if retry:
+            parts.append(f"重试 {retry.group(1)}")
+        if not parts:
+            # 兜底：去掉已由进度条展示的百分比，保留简要说明（如「登录中」）
+            clean = _PCT_RE.sub("", detail).strip()
+            parts.append(clean[:24])
+        return " ".join(p for p in parts if p)
+
+    @staticmethod
+    def _percent(detail: str) -> Optional[float]:
+        match = _PCT_RE.search(detail)
+        return max(0.0, min(100.0, float(match.group(1)))) if match else None
+
+    def _row_text(self, bar: _Bar) -> str:
+        """由 tqdm 生成一条完整进度条（含百分比、速率、ETA），按当前终端宽度自适应。"""
+        bar.ncols = self._width()
+        text = str(bar).replace("\n", " ")
+        # 详情被截断时（窄终端），把重试次数拼回行尾，保证重试提示不丢。
+        retry = _RETRY_RE.search(bar.postfix or "")
+        if retry and "重试" not in text:
+            text += f" 重试 {retry.group(1)}"
         return text
 
     def _redraw(self, force: bool = False) -> None:
         if not self._tty:
             return
         now = time.monotonic()
-        if not force and now - self._last_render < 1.0 / self._refresh_per_second:
+        if not force and now - self._last_render < self._mininterval:
             return
         self._last_render = now
-        lines = [self._line(self._rows[k]) for k in self._order if k in self._rows]
+        lines: List[str] = []
+        if self._overall is not None:
+            self._overall.n = self._done_count
+            self._overall.ncols = self._width()
+            lines.append(str(self._overall).replace("\n", " "))
+        lines.extend(self._row_text(self._bars[k]) for k in self._order if k in self._bars)
         if not self._cursor_hidden:
             self._write(_HIDE_CURSOR)
             self._cursor_hidden = True
@@ -270,16 +330,25 @@ class Console:
             self._write(_SHOW_CURSOR)
             self._cursor_hidden = False
 
-    def _put(self, key: str, data) -> AccountLine:
+    def _put(self, key: str, data) -> None:
         row = _coerce(data)
         if key not in self._rows:
             self._order.append(key)
+            self._bars[key] = self._new_bar(
+                total=100, unit="%", desc=self._desc(row), colour=self._colour(row)
+            )
         self._rows[key] = row
-        return row
+        bar = self._bars[key]
+        bar.desc = self._desc(row)
+        bar.postfix = self._postfix(row)
+        bar.colour = self._colour(row)
+        pct = self._percent(row.detail)
+        if pct is not None:
+            target = int(round(pct))
+            if target > bar.n:
+                bar.update(target - int(bar.n))
 
     # ---------- 对外接口（runner 调用） ----------
-    # 终端只显示「当前正在并行运行」的账号；完成/失败/跳过的一律移出活动区。
-    # 逐个账号的明细写入结果文件，屏幕只在结束时输出一行总数汇总。
     def start(self, key: str, data) -> None:
         with self._lock:
             self._put(key, data)
@@ -295,23 +364,39 @@ class Console:
             else:
                 # 非 TTY（管道/日志）无法原地刷新：用 \r 覆盖同一物理行，
                 # 采样显示当前进度，绝不往下堆。
-                row = self._rows[key]
-                self._write("\r" + _EL + self._line(row).replace("\n", " "))
+                self._log_line(self._row_text(self._bars[key]))
 
     def finish(self, key: str, data) -> None:
-        """账号结束：移出活动区；明细交给结果文件，不在屏幕打印。"""
+        """账号结束：移出活动区；明细交给结果文件，屏幕不留痕。"""
         with self._lock:
-            self._rows.pop(key, None)
-            if key in self._order:
-                self._order.remove(key)
-            self._redraw(force=True)
+            row = _coerce(data)
+            if self._done_count < self._overall_total:
+                self._done_count += 1
+            if self._tty:
+                self._rows.pop(key, None)
+                if key in self._order:
+                    self._order.remove(key)
+                bar = self._bars.pop(key, None)
+                if bar is not None:
+                    bar.close()
+                self._redraw(force=True)
+            else:
+                # 普通日志模式：每个账号结束时留一行精简记录
+                bar = self._bars.pop(key, None)
+                if bar is not None:
+                    bar.close()
+                self._rows.pop(key, None)
+                if key in self._order:
+                    self._order.remove(key)
+                self._write(f"[{row.status}] {row.username} {row.name} {row.detail}\n")
 
     def notice(self, text: str) -> None:
         """临时脱离活动区打印一行提示，随后重绘活动区。"""
         with self._lock:
             self._clear()
             self._write(text + "\n")
-            self._redraw(force=True)
+            if self._tty:
+                self._redraw(force=True)
 
     def summary(self, text: str) -> None:
         with self._lock:
@@ -319,7 +404,7 @@ class Console:
             if self._tty:
                 self._write("\033[96m" + text + _RESET + "\n")
             else:
-                self._write("\r" + _EL + text + "\n")
+                self._log_line(text + "\n")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -351,7 +436,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-w", "--workers", "--并行", dest="workers", metavar="N", type=int,
-        default=0, help="并行账号数（默认自动，最多 20；账号内始终单线程）",
+        default=0, help="并行账号数（默认自动，最多 32；账号内始终单线程）",
     )
     parser.add_argument(
         "-l", "--whitelist", "--白名单", dest="whitelist", metavar="学号,学号",
@@ -418,7 +503,8 @@ def main(argv: list[str] | None = None) -> int:
         heartbeat_step=args.step,
         max_restarts=args.max_restarts,
     )
-    console = Console()
+    # 总进度条以账号总数为分母；每账号一条 tqdm 进度条，刷新间隔 1 秒。
+    console = Console(total=len(accounts), mininterval=1.0)
     stop = threading.Event()
     runner = Runner(
         accounts=accounts,
@@ -446,4 +532,4 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-__all__ = ["Console", "AccountLine", "build_parser", "main"]
+__all__ = ["Console", "AccountLine", "build_parser", "main", "play_startup_animation"]

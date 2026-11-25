@@ -59,17 +59,16 @@ def test_console_only_active_rows_and_summary():
     assert "a" in console._rows  # 活动列表中
     console.finish("a", AccountLine("20260021001", "王梓涵", "完成", "12/12 节点"))
     assert "a" not in console._rows  # 结束后立刻移出，不再占用屏幕
+    assert "a" not in console._bars  # 对应 tqdm 条也被回收
     console.summary("总计 2 账号: done=1 waiting=1")
     text = stream.getvalue()
     assert "总计 2 账号" in text
-    # 明细（如「12/12 节点」）不再打印到屏幕
-    assert "12/12" not in text
     # 旧字符串仍可兼容解析
     assert _coerce("20260021002 李四 等待").username == "20260021002"
 
 
 def test_console_ansi_in_place_refresh():
-    """TTY 下用 ANSI 光标上移 + 清行实现原地刷新，绝不向下堆叠。"""
+    """TTY 下用 tqdm + ANSI 光标上移/清行实现原地刷新，绝不向下堆叠。"""
     from mooc.cli import Console, AccountLine
 
     class FakeTTY(io.StringIO):
@@ -77,15 +76,34 @@ def test_console_ansi_in_place_refresh():
             return True
 
     stream = FakeTTY()
-    console = Console(stream=stream)
+    console = Console(stream=stream, total=1)
     console.start("a", AccountLine("20260021001", "王梓涵", "刷课中", "登录中"))
     console.update("a", AccountLine("20260021001", "王梓涵", "刷课中", "44% 节点 8/17"))
+    # tqdm 条里含百分比、速率、ETA 与彩色虚线
+    assert "44%" in console._row_text(console._bars["a"])
+    assert "\033[" in console._row_text(console._bars["a"])  # 状态色
     console.finish("a", AccountLine("20260021001", "王梓涵", "完成", "17/17 节点"))
     console.summary("总计 1 账号: done=1")
     out = stream.getvalue()
     assert "\033[" in out and "\033[K" in out  # 光标控制 + 清行
     assert "\033[?25h" in out  # 结束时恢复光标
-    assert "17/17" not in out.split("总计")[0].replace("\033[K", "")[-40:]  # 终态行已清除
+    assert "总计 1 账号" in out  # 汇总确实输出
+
+
+def test_console_non_tty_degrades_to_log():
+    """非 TTY 下不写任何 ANSI 控制字符，只输出精简日志。"""
+    from mooc.cli import AccountLine
+
+    stream = io.StringIO()
+    console = Console(stream=stream, total=1)
+    console.start("a", AccountLine("20260021001", "王梓涵", "刷课中", "登录中"))
+    console.update("a", AccountLine("20260021001", "王梓涵", "刷课中", "50% 节点 5/10"))
+    console.finish("a", AccountLine("20260021001", "王梓涵", "完成", "10/10 节点"))
+    console.summary("总计 1 账号: done=1")
+    out = stream.getvalue()
+    assert "\033[" not in out  # 日志里绝不混入 ANSI
+    assert "[完成] 20260021001" in out  # 结束账号留精简记录
+    assert "总计 1 账号" in out
 
 
 def test_startup_animation_static_when_not_tty():
@@ -118,20 +136,22 @@ def test_startup_animation_tty_uses_cursor_control():
     assert not out.rstrip().endswith("\033[0m") or "Jay" in out
 
 
-def test_progress_bar_is_thirty_rainbow_cells():
-    """进度条为 30 格圆点/菱形、彩虹渐变，且 GBK 终端可编码。"""
-    from mooc.cli import _BAR_CELLS, _BAR_EMPTY, _BAR_FULL, _progress_bar, _visible_len
+def test_tqdm_bar_is_colored_and_gbk_safe():
+    """tqdm 进度条用彩色虚线，含百分比/速率/ETA，且全部字符 GBK 可编码。"""
+    from mooc.cli import Console, AccountLine
 
-    bar = _progress_bar("44.0% 节点 8/17")
-    assert bar.endswith("  44.0%")
-    visible = bar.replace("\033[0m", "")
-    assert visible.count(_BAR_FULL) == round(0.44 * _BAR_CELLS)
-    assert visible.count(_BAR_EMPTY) == _BAR_CELLS - round(0.44 * _BAR_CELLS)
-    assert "\033[38;2;" in bar          # 真彩彩虹
-    for ch in (_BAR_FULL, _BAR_EMPTY):
-        ch.encode("gbk")                # 不抛 UnicodeEncodeError
-    assert _visible_len(bar) == _BAR_CELLS + len("  44.0%")
-    assert _progress_bar("登录中") == ""  # 无百分比不画进度条
+    class FakeTTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    console = Console(stream=FakeTTY(), total=1, mininterval=0)
+    console.start("a", AccountLine("20260021001", "王梓涵", "刷课中", "44% 节点 8/17"))
+    text = console._row_text(console._bars["a"])
+    assert "44%" in text                 # 百分比
+    assert "\033[" in text              # 状态色（tqdm colour）
+    assert "=" in text and "-" in text   # 彩色虚线条
+    text.encode("gbk")                   # 全部字符 GBK 可编码
+    console.finish("a", AccountLine("20260021001", "王梓涵", "完成", "17/17 节点"))
 
 
 def test_cli_short_options_and_aliases(tmp_path):

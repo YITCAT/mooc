@@ -9,7 +9,7 @@ description = "英华学堂网课助手（精简版：账号内串行、账号�
 readme = "README.md"
 requires-python = ">=3.9"
 authors = [{ name = "Jay" }]
-dependencies = ["requests>=2.31.0", "openpyxl>=3.1.0"]
+dependencies = ["requests>=2.31.0", "openpyxl>=3.1.0", "tqdm>=4.66.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0"]
