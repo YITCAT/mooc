@@ -112,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
         max_restarts=args.max_restarts,
     )
     console = Console()
+    stop = threading.Event()
     runner = Runner(
         accounts=accounts,
         options=options,
@@ -120,14 +121,15 @@ def main(argv: list[str] | None = None) -> int:
         workers=args.workers,
         whitelist=whitelist,
         dry_run=args.dry_run,
+        stop_event=stop,
     )
 
-    stop = threading.Event()
     try:
         runner.run()
     except KeyboardInterrupt:
+        # 兜底：runner.run() 内部已处理中断，这里仅防御极早期（如读表阶段）的中断。
         stop.set()
-        print("\n已中断", file=sys.stderr)
+        console.notice("已中断")
         return 130
     if runner.invalid:
         print(f"登录失败 {len(runner.invalid)} 个账号: "

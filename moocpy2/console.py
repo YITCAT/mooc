@@ -163,6 +163,11 @@ class Console:
             if self._live is not None:
                 self._live.update(self._table())
 
+    def notice(self, text: str) -> None:
+        """在活动表格上方打印一行提示（Live 激活时 rich 会自动让位）。"""
+        with self._lock:
+            self._rich.print(Text(text, style="bold yellow"))
+
     def summary(self, text: str) -> None:
         with self._lock:
             if self._live is not None:

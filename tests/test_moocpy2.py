@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 import time
 
 from moocpy2.accounts import Account, read_accounts
@@ -95,3 +96,52 @@ def test_runner_dry_run_and_invalid_persistence(tmp_path):
     )
     results = runner.run()
     assert results["https://yit.xinghanjjkj.com|bad"].status == "skipped"
+
+
+def test_ctrl_c_marks_interrupted_and_saves_state(tmp_path):
+    """模拟 Ctrl+C：请停止后账号标记为已中断，且不会被误记入断点完成。"""
+    import threading
+    from unittest.mock import patch
+
+    from moocpy2.client import StudyOptions
+
+    state_path = str(tmp_path / "state.json")
+    state = ResumeState(path=state_path)
+    account = Account("u1", "甲", "p1")
+    stop = threading.Event()
+    runner = Runner(
+        accounts=[account],
+        options=StudyOptions(base_url="https://x"),
+        state=state,
+        console=Console(stream=io.StringIO()),
+        workers=1,
+        stop_event=stop,
+    )
+
+    # 模拟一个正在刷课的客户端：login 正常，但 study_course 因停止标志返回未完成
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def login(self):
+            pass
+
+        def get_courses(self):
+            course = type("C", (), {"closed": False, "finished": False, "id": 1})()
+            return [course]
+
+        def study_course(self, course):
+            return __import__("moocpy2.client", fromlist=["StudyStats"]).StudyStats(0, 0, 0, 0)
+
+        def close(self):
+            pass
+
+    # 预置停止标志，模拟账号跑到检查点时收到中断
+    stop.set()
+    with patch("moocpy2.runner.YingHua", FakeClient):
+        results = runner.run()
+
+    res = results["https://x|u1"]
+    assert res.status == "interrupted"
+    assert not state.is_done(account, "https://x")  # 中断账号绝不能记入完成
+    assert os.path.exists(state_path)  # 进度正常落盘

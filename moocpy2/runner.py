@@ -56,6 +56,7 @@ class Runner:
         self.stop_event = stop_event or threading.Event()
         self.results: Dict[str, AccountResult] = {}
         self.invalid: List[Account] = []
+        self.interrupted: bool = False
 
     def _save_invalid(self) -> str:
         """把密码错误账号落盘，便于后续单独处理。"""
@@ -100,6 +101,7 @@ class Runner:
         return {
             "pending": "等待", "running": "刷课中", "done": "完成",
             "skipped": "跳过", "failed": "失败", "bad-login": "密码错",
+            "interrupted": "已中断",
         }.get(status, status)
 
     def _line(self, result: AccountResult, detail: str) -> AccountLine:
@@ -166,7 +168,10 @@ class Runner:
                 done_nodes += stats.finished
                 failed += stats.failed
             result.stats = StudyStats(total_nodes, done_nodes, 0, failed)
-            if failed:
+            if self.stop_event.is_set():
+                result.status = "interrupted"
+                result.message = "已中断（进度已保存，下次继续）"
+            elif failed:
                 result.status = "failed"
                 result.message = f"{failed} 节点失败"
             else:
@@ -184,29 +189,54 @@ class Runner:
             client.close()
             self._finish(key, result)
 
+    def request_stop(self) -> None:
+        """请求中断：置位停止标志，正在运行的账号会在下一个检查点退出。"""
+        self.stop_event.set()
+
     def run(self) -> Dict[str, AccountResult]:
         pending = self._prepare()
 
         workers = max(1, self.workers) if self.workers > 0 else max(1, min(20, len(pending)))
-        if pending:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [pool.submit(self._run_account, a) for a in pending]
-                try:
-                    for future in as_completed(futures):
-                        future.result()
-                except KeyboardInterrupt:
-                    self.stop_event.set()
-                    for future in futures:
-                        future.cancel()
-                    raise
+        try:
+            if pending:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(self._run_account, a) for a in pending]
+                    try:
+                        for future in as_completed(futures):
+                            future.result()
+                    except KeyboardInterrupt:
+                        # Ctrl+C：置停止标志让工作线程在检查点退出，再等它们收尾。
+                        self.interrupted = True
+                        self.stop_event.set()
+                        self.console.notice("收到 Ctrl+C，正在安全停止并保存进度…（再按一次强制退出）")
+                        for future in futures:
+                            future.cancel()
+                        for future in futures:
+                            try:
+                                future.result(timeout=30)
+                            except Exception:  # pragma: no cover - 收尾阶段不抛错
+                                pass
+        finally:
+            # 无论正常结束、中断还是异常，收尾都执行：标记未完成账号、落盘、汇总。
+            for account in pending:
+                key = f"{self._base_url(account)}|{account.username}"
+                result = self.results.get(key)
+                if result is None or result.status == "pending":
+                    result = result or AccountResult(account.username, account.name)
+                    result.status = "interrupted"
+                    result.message = "未开始（已中断）"
+                    self.results[key] = result
+                    self.console.finish(key, self._line(result, result.message))
 
-        self.state.save()
-        self.invalid_path = self._save_invalid() if self.invalid else ""
-        counts: Dict[str, int] = {}
-        for result in self.results.values():
-            counts[result.status] = counts.get(result.status, 0) + 1
-        summary = "  ".join(f"{k}={v}" for k, v in sorted(counts.items()))
-        self.console.summary(f"总计 {len(self.results)} 账号: {summary}")
+            self.state.save()
+            self.invalid_path = self._save_invalid() if self.invalid else ""
+            counts: Dict[str, int] = {}
+            for result in self.results.values():
+                counts[result.status] = counts.get(result.status, 0) + 1
+            summary = "  ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+            if self.interrupted:
+                summary = "已中断  " + summary
+            self.console.summary(f"总计 {len(self.results)} 账号: {summary}")
         return self.results
 
 
