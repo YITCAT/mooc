@@ -1,4 +1,4 @@
-"""命令行入口 + rich 终端显示（每账号一条，原地实时刷新、不向下堆叠）。"""
+"""命令行入口 + 终端显示（ANSI 光标控制，每账号一条，原地刷新不堆叠）。"""
 
 from __future__ import annotations
 
@@ -9,11 +9,6 @@ import sys
 import threading
 import time
 from typing import Dict, List, Optional, Union
-
-from rich.console import Console as RichConsole
-from rich.live import Live
-from rich.panel import Panel
-from rich.text import Text
 
 from . import __version__
 from .app import (
@@ -27,16 +22,17 @@ from .app import (
 from .core import StudyOptions
 
 
-STATUS_STYLE = {
-    "等待": "dim",
-    "刷课中": "bold cyan",
-    "完成": "bold green",
-    "跳过": "yellow",
-    "失败": "bold red",
-    "密码错": "red",
+# ANSI 颜色码（仅色彩，不含光标控制；不依赖任何第三方终端库）。
+# 全部使用 ASCII 图标，保证 GBK 终端也不会 UnicodeEncodeError。
+_COLOR = {
+    "等待": "\033[2m",       # 暗
+    "刷课中": "\033[96m",    # 亮青
+    "完成": "\033[92m",      # 亮绿
+    "跳过": "\033[93m",      # 亮黄
+    "失败": "\033[91m",      # 亮红
+    "密码错": "\033[91m",
 }
-# 全部使用 ASCII，保证 GBK 终端也能输出（rich 的 Windows 渲染器
-# 只对制表符做转换，✔/⊘/✖ 等符号在 GBK 下会 UnicodeEncodeError）
+_RESET = "\033[0m"
 STATUS_ICON = {
     "等待": "[.]",
     "刷课中": "[>]",
@@ -46,6 +42,13 @@ STATUS_ICON = {
     "密码错": "[!]",
 }
 _PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+
+# ANSI 光标控制：\\\\033[H 回左上；\\\\033[K 清到行尾；\\\\033[{n}A 上移 n 行
+_CUP = "\033[H"
+_EL = "\033[K"
+_UP = "\033[{}A"
+_HIDE_CURSOR = "\033[?25l"
+_SHOW_CURSOR = "\033[?25h"
 
 
 def _progress_bar(detail: str) -> str:
@@ -75,57 +78,88 @@ def _coerce(data: Union[str, AccountLine, Dict[str, str]]) -> AccountLine:
 
 
 class Console:
+    """用 ANSI 转义自己控制光标，实现「每账号一行、原地刷新、绝不堆叠」。
+
+    不再依赖 rich Live（它在部分 VS Code 终端下无法正确把光标移回原行，
+    导致每次刷新另起一行）。原理：每次重绘先把光标上移到活动区首行，
+    逐行 \033[K 清行后重写；行数变化时清掉多余的行。
+    """
+
     def __init__(self, stream=None, refresh_per_second: float = 4.0) -> None:
-        self._rich = RichConsole(file=stream or sys.stdout, highlight=False)
-        self._tty = bool(self._rich.is_terminal)
+        self._stream = stream or sys.stdout
+        self._tty = getattr(self._stream, "isatty", lambda: False)()
         self._lock = threading.RLock()
         self._order: List[str] = []
-        # 只保存正在并行运行的账号；完成/失败/跳过的一律移出表格。
         self._rows: Dict[str, AccountLine] = {}
-        self._live: Optional[Live] = None
+        self._printed = 0  # 当前屏幕上活动区占用的行数
+        self._cursor_hidden = False
         self._refresh_per_second = refresh_per_second
-        self._last_render = 0.0  # 非 TTY 下节流，避免每个节点都刷一行
+        self._last_render = 0.0
 
-    # ---------- 渲染 ----------
+    # ---------- 基础输出 ----------
+    def _write(self, text: str) -> None:
+        self._stream.write(text)
+        self._stream.flush()
+
     @staticmethod
-    def _status_text(status: str) -> Text:
-        icon = STATUS_ICON.get(status, "·")
-        return Text(f"{icon} {status}", style=STATUS_STYLE.get(status, ""))
+    def _width() -> int:
+        try:
+            import shutil
+            return shutil.get_terminal_size((100, 24)).columns
+        except Exception:
+            return 100
 
-    def _line(self, row: AccountLine) -> Text:
-        """一个账号 = 一行：图标 学号 姓名 状态 进度条 详情。"""
-        line = Text()
-        line.append_text(self._status_text(row.status))
-        line.append(f" {row.username:<13}")
-        line.append(f"{(row.name or row.username):<9} ")
+    def _line(self, row: AccountLine) -> str:
+        """一个账号 = 一行：图标 状态 学号 姓名 进度条 详情（带 ANSI 颜色）。"""
+        icon = STATUS_ICON.get(row.status, ".")
+        color = _COLOR.get(row.status, "")
+        head = f"{icon} {row.status}"
+        text = f"{color}{head}{_RESET} {row.username:<13}{(row.name or row.username):<9} "
         bar = _progress_bar(row.detail)
         if bar:
-            line.append(bar + " ", style="bold blue")
-        line.append(row.detail, style="dim" if row.status == "刷课中" else "")
-        return line
+            text += f"\033[94m{bar}{_RESET} "
+        text += row.detail
+        # 截断到终端宽度：超长会自动换行，破坏行数计算
+        width = self._width()
+        if width > 20 and len(text) > width:
+            text = text[: width - 1]
+        return text
 
-    def _renderable(self) -> Text:
-        """把所有活动账号拼成多行文本，交给 Live 原地刷新。"""
-        block = Text()
-        for index, key in enumerate(self._order):
-            row = self._rows.get(key)
-            if row is None:
-                continue
-            if index:
-                block.append("\n")
-            block.append_text(self._line(row))
-        return block
+    def _redraw(self, force: bool = False) -> None:
+        if not self._tty:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_render < 1.0 / self._refresh_per_second:
+            return
+        self._last_render = now
+        lines = [self._line(self._rows[k]) for k in self._order if k in self._rows]
+        if not self._cursor_hidden:
+            self._write(_HIDE_CURSOR)
+            self._cursor_hidden = True
+        out = ""
+        if self._printed:
+            out += _UP.format(self._printed)  # 光标上移回活动区首行
+        for line in lines:
+            out += _EL + line + "\n"
+        stale = self._printed - len(lines)
+        if stale > 0:
+            # 清掉本次比上次少的行，再把光标移回最后一条活动行之后，
+            # 保证下次 _UP 仍从活动区首行算起（不累积偏移）。
+            out += "".join(_EL + "\n" for _ in range(stale))
+            out += _UP.format(stale)
+        self._write(out)
+        self._printed = len(lines)
 
-    def _ensure_live(self) -> None:
-        if self._tty and self._live is None:
-            self._live = Live(
-                self._renderable(),
-                console=self._rich,
-                refresh_per_second=self._refresh_per_second,
-                transient=True,  # 退出时清除临时行，不向下堆叠
-                vertical_overflow="visible",
-            )
-            self._live.start()
+    def _clear(self) -> None:
+        """退出活动区：清掉已绘制的行，恢复光标显示。"""
+        if not self._tty:
+            return
+        if self._printed:
+            self._write(_UP.format(self._printed) + "".join(_EL + "\n" for _ in range(self._printed)))
+            self._printed = 0
+        if self._cursor_hidden:
+            self._write(_SHOW_CURSOR)
+            self._cursor_hidden = False
 
     def _put(self, key: str, data) -> AccountLine:
         row = _coerce(data)
@@ -135,51 +169,48 @@ class Console:
         return row
 
     # ---------- 对外接口（runner 调用） ----------
-    # 设计：终端只显示「当前正在并行运行」的账号；完成/失败/跳过的一律从
-    # 表格移除，不再永久打印。逐个账号的明细写入结果文件，屏幕只在结束时
-    # 输出一行总数汇总。这样屏幕上永远只有 <= workers 个学生。
+    # 终端只显示「当前正在并行运行」的账号；完成/失败/跳过的一律移出活动区。
+    # 逐个账号的明细写入结果文件，屏幕只在结束时输出一行总数汇总。
     def start(self, key: str, data) -> None:
         with self._lock:
             self._put(key, data)
-            self._ensure_live()
-            if self._live is not None:
-                self._live.update(self._renderable())
+            self._redraw(force=True)
 
     def update(self, key: str, data) -> None:
         with self._lock:
             if key not in self._rows:
-                return  # 不在活动列表里的账号不显示（已完成/未开始）
+                return  # 不在活动区里的账号不显示
             self._put(key, data)
-            if self._live is not None:
-                now = time.monotonic()
-                # 节流：避免每个节点心跳都重绘整张表，减轻开销
-                if now - self._last_render >= 1.0 / self._refresh_per_second:
-                    self._last_render = now
-                    self._live.update(self._renderable())
+            if self._tty:
+                self._redraw()
+            else:
+                # 非 TTY（管道/日志）无法原地刷新：用 \r 覆盖同一物理行，
+                # 采样显示当前进度，绝不往下堆。
+                row = self._rows[key]
+                self._write("\r" + _EL + self._line(row).replace("\n", " "))
 
     def finish(self, key: str, data) -> None:
-        """账号结束：从活动表移除；明细交给结果文件，不在屏幕打印。"""
+        """账号结束：移出活动区；明细交给结果文件，不在屏幕打印。"""
         with self._lock:
             self._rows.pop(key, None)
             if key in self._order:
                 self._order.remove(key)
-            if self._live is not None:
-                self._live.update(self._renderable())
+            self._redraw(force=True)
 
     def notice(self, text: str) -> None:
-        """在活动表格上方打印一行提示（Live 激活时 rich 会自动让位）。"""
+        """临时脱离活动区打印一行提示，随后重绘活动区。"""
         with self._lock:
-            self._rich.print(Text(text, style="bold yellow"))
+            self._clear()
+            self._write(text + "\n")
+            self._redraw(force=True)
 
     def summary(self, text: str) -> None:
         with self._lock:
-            if self._live is not None:
-                self._live.stop()
-                self._live = None
+            self._clear()
             if self._tty:
-                self._rich.print(Panel(Text(text, justify="center"), title="汇总", border_style="cyan"))
+                self._write("\033[96m" + text + _RESET + "\n")
             else:
-                self._rich.print(text)
+                self._write("\r" + _EL + text + "\n")
 
 
 def build_parser() -> argparse.ArgumentParser:

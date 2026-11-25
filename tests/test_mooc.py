@@ -49,7 +49,7 @@ def test_state_roundtrip(tmp_path):
 
 
 def test_console_only_active_rows_and_summary():
-    """终端只保留正在并行的账号；结束后移出表格，只在屏幕输出汇总。"""
+    """终端只保留正在并行的账号；结束后移出活动区，只在屏幕输出汇总。"""
     from mooc.cli import AccountLine, _coerce
 
     stream = io.StringIO()
@@ -66,6 +66,26 @@ def test_console_only_active_rows_and_summary():
     assert "12/12" not in text
     # 旧字符串仍可兼容解析
     assert _coerce("20260021002 李四 等待").username == "20260021002"
+
+
+def test_console_ansi_in_place_refresh():
+    """TTY 下用 ANSI 光标上移 + 清行实现原地刷新，绝不向下堆叠。"""
+    from mooc.cli import Console, AccountLine
+
+    class FakeTTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    stream = FakeTTY()
+    console = Console(stream=stream)
+    console.start("a", AccountLine("20260021001", "王梓涵", "刷课中", "登录中"))
+    console.update("a", AccountLine("20260021001", "王梓涵", "刷课中", "44% 节点 8/17"))
+    console.finish("a", AccountLine("20260021001", "王梓涵", "完成", "17/17 节点"))
+    console.summary("总计 1 账号: done=1")
+    out = stream.getvalue()
+    assert "\033[" in out and "\033[K" in out  # 光标控制 + 清行
+    assert "\033[?25h" in out  # 结束时恢复光标
+    assert "17/17" not in out.split("总计")[0].replace("\033[K", "")[-40:]  # 终态行已清除
 
 
 def test_cli_short_options_and_aliases(tmp_path):
