@@ -258,11 +258,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-i", "--interval", "--间隔", dest="interval", metavar="秒",
-        type=float, default=10.0, help="心跳间隔秒数（默认 %(default)s）",
+        type=float, default=3.0, help="心跳间隔秒数（默认 %(default)s，与步长保持 1:1 最安全）",
     )
     parser.add_argument(
         "-t", "--step", "--步长", dest="step", metavar="N",
-        type=int, default=10, help="每次心跳的 studyTime 增量（默认 %(default)s）",
+        type=int, default=3, help="每次心跳的 studyTime 增量（默认 %(default)s，与间隔 1:1）",
     )
     parser.add_argument(
         "-r", "--restarts", "--max-restarts", "--重试", dest="max_restarts",

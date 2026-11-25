@@ -74,8 +74,8 @@ Windows 用户也可以直接双击 `scripts/run.bat`。
 | `-l` | `--whitelist` / `--白名单` | 优先刷课的学号，逗号分隔 |
 | `-u` | `--url` / `--base-url` / `--站点` | 站点地址，默认 `https://yit.xinghanjjkj.com` |
 | `-s` | `--school` / `--school-id` / `--学校` | 学校 ID，默认 0 |
-| `-i` | `--interval` / `--间隔` | 心跳间隔秒数，默认 10 |
-| `-t` | `--step` / `--步长` | 每次心跳的 studyTime 增量，默认 10 |
+| `-i` | `--interval` / `--间隔` | 心跳间隔秒数，默认 3（与步长保持 1:1 最安全） |
+| `-t` | `--step` / `--步长` | 每次心跳的 studyTime 增量，默认 3（与间隔 1:1） |
 | `-r` | `--restarts` / `--max-restarts` / `--重试` | 单节点失败重试次数，默认 3 |
 | `-S` | `--state` / `--状态` | 断点续传文件，默认 `.moocpy-state.json` |
 | `-n` | `--no-resume` / `--重刷` | 忽略断点续传记录，全部重刷 |

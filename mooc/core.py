@@ -221,8 +221,8 @@ def build_session(timeout: float = DEFAULT_TIMEOUT) -> requests.Session:
 class StudyOptions:
     base_url: str = "https://yit.xinghanjjkj.com"
     school_id: int = 0
-    heartbeat_interval: float = 10.0
-    heartbeat_step: int = 10
+    heartbeat_interval: float = 3.0
+    heartbeat_step: int = 3
     max_restarts: int = 3
     stop_event: Optional[Any] = None
     solver: Optional[Callable[[bytes], str]] = None
