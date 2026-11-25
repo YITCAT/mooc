@@ -58,6 +58,12 @@ class TestLogin:
         with pytest.raises(LoginError, match="密码错误"):
             make_client(session).login()
 
+    def test_login_status_false_raises(self) -> None:
+        session = fakes.FakeSession()
+        session.on_json(LOGIN_PATH, {"status": False, "msg": "账号不存在"})
+        with pytest.raises(LoginError, match="账号不存在"):
+            make_client(session).login()
+
     def test_token_injected_into_later_forms(self) -> None:
         session = base_session()
         client = make_client(session)

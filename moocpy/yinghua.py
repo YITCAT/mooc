@@ -31,7 +31,14 @@ import requests
 
 from .captcha import CAPTCHA_PATH, Solver, resolve_solver
 from .config import User
-from .errors import ApiError, CaptchaError, LoginError, NetworkError, StudyError
+from .errors import (
+    ApiError,
+    CaptchaError,
+    InvalidCredentialsError,
+    LoginError,
+    NetworkError,
+    StudyError,
+)
 from .http import DEFAULT_TIMEOUT, build_session
 from .logger import Logger, get_logger
 from .models import (
@@ -60,6 +67,39 @@ NODE_VIDEO_PATH = "/api/node/video.json"
 
 # 单个心跳请求里最多重试几次验证码（原版是无上限 goto）
 MAX_CAPTCHA_RETRIES = 3
+
+# 单次心跳连续网络错误上限。服务端不可达时无限重试会让任务永远卡住，
+# 超过该次数后放弃当前节点，交给外层重开/失败计数。
+MAX_HEARTBEAT_NETWORK_ERRORS = 10
+
+# 登录失败消息命中这些关键词时视为账号/密码错误，可安全地从配置中剔除。
+# 其余失败（系统繁忙、账号锁定、验证码异常等）只跳过，不删除账号。
+_CREDENTIAL_HINTS = (
+    "密码错误",
+    "密码不正确",
+    "密码有误",
+    "密码不对",
+    "账号或密码",
+    "帐号或密码",
+    "用户名或密码",
+    "账号不存在",
+    "帐号不存在",
+    "用户不存在",
+    "用户名不存在",
+    "学号不存在",
+    "该用户不存在",
+    "该账号不存在",
+    "invalid password",
+    "incorrect password",
+    "wrong password",
+    "user not found",
+    "account not found",
+)
+
+
+def _looks_like_credential_error(message: str) -> bool:
+    text = (message or "").lower()
+    return any(hint in text for hint in _CREDENTIAL_HINTS)
 
 
 @dataclass
@@ -229,8 +269,11 @@ class YingHua:
         )
 
         code = as_int(payload.get("_code"))
-        if code != 0:
-            raise LoginError(as_str(payload.get("msg"), "登录失败"), code=code)
+        if code != 0 or payload.get("status") is False:
+            message = as_str(payload.get("msg"), "登录失败")
+            if _looks_like_credential_error(message):
+                raise InvalidCredentialsError(message, code=code)
+            raise LoginError(message, code=code)
 
         data = LoginData.from_payload(payload)
         self.login_data = data
@@ -310,6 +353,7 @@ class YingHua:
         last_error: Optional[BaseException] = None
 
         while True:
+            last_error = None
             state = _ProgressState()
             poller = threading.Thread(
                 target=self._poll_progress,
@@ -386,6 +430,7 @@ class YingHua:
         study_time = 1
         study_id = 0
         beats = 0
+        network_errors = 0
 
         self.output(f"当前第 {node.idx} 课, [{node.name}][nodeId={node.id}]")
 
@@ -399,10 +444,17 @@ class YingHua:
 
             result = self._submit_heartbeat(node, study_time, study_id)
             if result is None:
-                # 网络错误已记录，等下一轮重试
+                # 网络错误已记录，等下一轮重试；但不能无限重试
+                network_errors += 1
+                if network_errors >= MAX_HEARTBEAT_NETWORK_ERRORS:
+                    raise StudyError(
+                        f"节点[{node.name}][nodeId={node.id}] "
+                        f"连续 {network_errors} 次网络错误，放弃该节点"
+                    )
                 self._sleep(opts.heartbeat_interval)
                 continue
 
+            network_errors = 0
             if result.study_id:
                 study_id = result.study_id
 
@@ -526,6 +578,15 @@ class YingHua:
             self.session.close()
         except Exception:  # pragma: no cover
             pass
+
+    def close_idle(self) -> None:
+        """释放会话连接池里的空闲连接。
+
+        上千个账号各自 retain 一条 keep-alive 连接会耗尽文件句柄
+        （`Too many open files`）。这里只关闭底层连接，会话里的 cookie /
+        token 仍然保留，下次请求会自动重新建连。
+        """
+        self.close()
 
     def output(self, message: str) -> None:
         self.log.info("[TID=%s][%s] %s", _thread_id(), self.user.username, message)

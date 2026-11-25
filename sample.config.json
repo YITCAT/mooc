@@ -1,7 +1,10 @@
 {
   "global": {
     "server": "127.0.0.1:10086",
-    "limit": 3
+    "limit": 3,
+    "threads": 0,
+    "prune_invalid": false,
+    "whitelist": []
   },
   "users": [
     {

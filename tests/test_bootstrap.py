@@ -9,6 +9,7 @@ from urllib.parse import parse_qs
 import pytest
 
 from moocpy import __version__, bootstrap
+from moocpy.config import User
 
 
 class _ApiHandler(BaseHTTPRequestHandler):
@@ -160,7 +161,7 @@ class TestCopyright:
     def test_contains_version_and_author(self) -> None:
         text = bootstrap.copyright_text()
         assert "Github" in text
-        assert "Pluto" in text
+        assert "Jay" in text
         assert __version__ in text
 
     def test_mentions_python_runtime(self) -> None:
@@ -185,8 +186,10 @@ class TestParseArgs:
         assert args.config == "config.json"
         assert args.interval == 10.0
         assert args.max_restarts == 3
+        assert args.account_limit is None
         assert not args.no_web
         assert not args.dry_run
+        assert not args.verbose
 
     def test_flags(self) -> None:
         args = bootstrap.parse_args(
@@ -202,6 +205,63 @@ class TestParseArgs:
         with pytest.raises(SystemExit) as exc:
             bootstrap.parse_args(["--version"])
         assert exc.value.code == 0
+
+    def test_prune_invalid_flag(self) -> None:
+        assert bootstrap.parse_args(["--prune-invalid"]).prune_invalid
+        assert bootstrap.parse_args(["--remove-invalid"]).prune_invalid
+        assert not bootstrap.parse_args([]).prune_invalid
+
+    def test_account_limit_aliases(self) -> None:
+        assert bootstrap.parse_args(["-t", "5"]).account_limit == 5
+        assert bootstrap.parse_args(["--threads", "6"]).account_limit == 6
+        assert bootstrap.parse_args(["--account-limit", "7"]).account_limit == 7
+        assert bootstrap.parse_args(["--max-accounts", "8"]).account_limit == 8
+
+
+class TestWhitelist:
+    def test_config_whitelist_logs_in_first(self, api: FakeApi, tmp_path) -> None:
+        payload = {
+            "global": {
+                "server": ":10086",
+                "limit": 1,
+                "threads": 1,
+                "whitelist": ["u2"],
+            },
+            "users": [
+                {"base_url": api.base_url, "username": f"u{i}", "password": "p"}
+                for i in range(3)
+            ],
+        }
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        code = bootstrap.run(
+            [
+                "-c",
+                str(path),
+                "--no-web",
+                "--no-copyright",
+                "--interval",
+                "0",
+                "--log-dir",
+                str(tmp_path / "logs"),
+            ]
+        )
+        assert code == 0
+        logins = [
+            form
+            for call_path, form in api.calls
+            if call_path == "/api/login.json"
+        ]
+        assert [form["username"] for form in logins] == ["u2", "u0", "u1"]
+
+    def test_prioritize_keeps_original_order(self) -> None:
+        users = [
+            User(base_url="https://a.test", username="u1", password="p1"),
+            User(base_url="https://a.test", username="u2", password="p2"),
+            User(base_url="https://a.test", username="u3", password="p3"),
+        ]
+        ordered = bootstrap.prioritize_users(users, {"u3", "u1"})
+        assert [user.username for user in ordered] == ["u1", "u3", "u2"]
 
 
 class TestRunEndToEnd:
@@ -234,6 +294,39 @@ class TestRunEndToEnd:
         assert all(form["nodeId"] == "100" for form in forms)
         # 只刷未完成的课程 1，课程 2 进度 100% 应被跳过
         assert api.paths().count("/api/course/chapter.json") == 1
+
+    def test_account_limit_runs_batches_sequentially(self, api: FakeApi, tmp_path) -> None:
+        payload = {
+            "global": {"server": ":10086", "limit": 1},
+            "users": [
+                {"base_url": api.base_url, "username": f"u{i}", "password": "p"}
+                for i in range(3)
+            ],
+        }
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        code = bootstrap.run(
+            [
+                "-c",
+                str(path),
+                "--no-web",
+                "--no-copyright",
+                "--interval",
+                "0",
+                "-t",
+                "1",
+                "--log-dir",
+                str(tmp_path / "logs"),
+            ]
+        )
+        assert code == 0
+        paths = api.paths()
+        logins = [i for i, p in enumerate(paths) if p == "/api/login.json"]
+        chapters = [i for i, p in enumerate(paths) if p == "/api/course/chapter.json"]
+        assert len(logins) == 3
+        # 每批只有 1 个账号：下一个账号必须等上一个账号开始刷课之后才登录
+        assert chapters[0] < logins[1]
+        assert chapters[1] < logins[2]
 
     def test_missing_config_returns_error(self, tmp_path) -> None:
         code = bootstrap.run(

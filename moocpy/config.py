@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field
+import tempfile
+from dataclasses import dataclass, field, replace
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 from .errors import ConfigError
-from .models import as_dict, as_int, as_list, as_str
+from .models import as_bool, as_dict, as_int, as_list, as_str
 
 DEFAULT_SERVER = ":10086"
 DEFAULT_LIMIT = 3
@@ -69,10 +70,25 @@ class User:
         )
 
 
+def _parse_names(value: Any) -> Tuple[str, ...]:
+    """把 whitelist 写成列表、逗号分隔字符串或换行分隔字符串都能解析。"""
+    if isinstance(value, str):
+        items = value.replace("，", ",").replace("\n", ",").split(",")
+    else:
+        items = [as_str(item) for item in as_list(value)]
+    return tuple(dict.fromkeys(name.strip() for name in items if name.strip()))
+
+
 @dataclass(frozen=True)
 class Global:
     server: str = DEFAULT_SERVER
     limit: int = DEFAULT_LIMIT
+    threads: int = 0
+    """同时刷课的账号数上限；0 表示不限制。"""
+    prune_invalid: bool = False
+    """是否在运行结束后自动剔除账号/密码错误的账号。"""
+    whitelist: Tuple[str, ...] = ()
+    """优先刷课的学号列表。"""
 
     @property
     def host(self) -> str:
@@ -95,7 +111,13 @@ class Global:
         # 原始实现里 limit <= 0 会导致零 worker + 永久阻塞，这里直接纠正
         if limit <= 0:
             limit = DEFAULT_LIMIT
-        return cls(server=server, limit=limit)
+        return cls(
+            server=server,
+            limit=limit,
+            threads=max(0, as_int(payload.get("threads"), 0)),
+            prune_invalid=as_bool(payload.get("prune_invalid"), False),
+            whitelist=_parse_names(payload.get("whitelist")),
+        )
 
 
 @dataclass(frozen=True)
@@ -112,6 +134,18 @@ class Config:
         return self.global_.limit
 
     @property
+    def threads(self) -> int:
+        return self.global_.threads
+
+    @property
+    def prune_invalid(self) -> bool:
+        return self.global_.prune_invalid
+
+    @property
+    def whitelist(self) -> Tuple[str, ...]:
+        return self.global_.whitelist
+
+    @property
     def host(self) -> str:
         return self.global_.host
 
@@ -120,7 +154,11 @@ class Config:
         return self.global_.port
 
     def effective_limit(self, task_count: int) -> int:
-        """实际 worker 数 = min(limit, 任务数)，且至少为 1。"""
+        """实际 worker 数 = min(limit, 任务数)，且至少为 1。
+
+        未指定 `-t` 时，`limit` 是所有账号共享的总并发课程数；
+        指定 `-t N` 后，`limit` 是每个账号的并发课程数。
+        """
         if task_count <= 0:
             return 0
         return max(1, min(self.global_.limit, task_count))
@@ -139,7 +177,13 @@ class Config:
 
     def to_payload(self) -> dict:
         return {
-            "global": {"server": self.global_.server, "limit": self.global_.limit},
+            "global": {
+                "server": self.global_.server,
+                "limit": self.global_.limit,
+                "threads": self.global_.threads,
+                "prune_invalid": self.global_.prune_invalid,
+                "whitelist": list(self.global_.whitelist),
+            },
             "users": [
                 {
                     "base_url": user.base_url,
@@ -187,7 +231,7 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> Config:
     try:
         with open(path, "r", encoding="utf-8-sig") as handle:
             raw = handle.read()
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise ConfigError(f"读取配置文件失败: {exc}") from exc
 
     if not raw.strip():
@@ -202,9 +246,47 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> Config:
 
 
 def dump_config(config: Config, path: str) -> None:
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(config.to_payload(), handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
+    """原子写入配置。
+
+    先写同目录下的临时文件，`fsync` 后再 `os.replace` 覆盖原文件。
+    直接覆盖写如果中途崩溃/断电，会让上千条账号的 `config.json` 变成半截 JSON。
+    """
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError:
+        mode = 0o644
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(config.to_payload(), handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:  # pragma: no cover - 个别文件系统不支持 chmod
+            pass
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def prune_users(config: Config, users: Sequence[User]) -> Tuple[Config, int]:
+    """从配置中移除指定账号（按 base_url + username 匹配）。
+
+    返回 (新配置, 实际移除数量)。相同账号重复配置时也会一并移除。
+    """
+    invalid = {(user.base_url, user.username) for user in users}
+    kept = tuple(
+        user for user in config.users if (user.base_url, user.username) not in invalid
+    )
+    return replace(config, users=kept), len(config.users) - len(kept)
 
 
 __all__ = [
@@ -214,5 +296,6 @@ __all__ = [
     "User",
     "load_config",
     "dump_config",
+    "prune_users",
     "split_server",
 ]

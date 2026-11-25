@@ -8,7 +8,7 @@ version = "2.0.0"
 description = "英华学堂网课助手（Python 重构版）"
 readme = "README.md"
 requires-python = ">=3.9"
-authors = [{ name = "Pluto" }]
+authors = [{ name = "Jay" }]
 dependencies = ["requests>=2.31.0"]
 
 [project.optional-dependencies]

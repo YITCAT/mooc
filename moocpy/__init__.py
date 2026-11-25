@@ -7,6 +7,6 @@
 from __future__ import annotations
 
 __version__ = "2.0.0"
-__author__ = "Pluto"
+__author__ = "Jay"
 
 __all__ = ["__version__", "__author__"]

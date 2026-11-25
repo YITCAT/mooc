@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 import fakes
 import pytest
@@ -129,6 +130,44 @@ class TestCollect:
         tasks = runner.collect()
         assert len(tasks) == 1
         assert tasks[0].user.username == "u2"
+
+    def test_login_failure_is_recorded_as_invalid(self, monkeypatch) -> None:
+        runner = Runner(make_config(), options=FAST, logger=quiet_logger("t-collect3"))
+        bad = fakes.FakeSession().on_json(LOGIN_PATH, {"_code": 1, "msg": "密码错误"})
+        good = wire(fakes.FakeSession())
+        sessions = iter([bad, good])
+
+        real_client_for = runner.client_for
+
+        def fake_client_for(user):
+            client = real_client_for(user)
+            client.session = next(sessions)
+            return client
+
+        monkeypatch.setattr(runner, "client_for", fake_client_for)
+        runner.collect()
+        assert [user.username for user in runner.invalid_users] == ["u1"]
+
+    def test_network_error_is_not_recorded_as_invalid(self, monkeypatch) -> None:
+        runner = Runner(make_config(), options=FAST, logger=quiet_logger("t-collect4"))
+        good = wire(fakes.FakeSession())
+
+        real_client_for = runner.client_for
+
+        def fake_client_for(user):
+            client = real_client_for(user)
+            if user.username == "u1":
+                def boom(_form):
+                    raise OSError(24, "Too many open files")
+                client.session = fakes.FakeSession().on(LOGIN_PATH, boom)
+            else:
+                client.session = good
+            return client
+
+        monkeypatch.setattr(runner, "client_for", fake_client_for)
+        tasks = runner.collect()
+        assert runner.invalid_users == []
+        assert [task.user.username for task in tasks] == ["u2"]
 
     def test_collect_without_users_returns_empty(self) -> None:
         config = Config(users=())
@@ -264,3 +303,147 @@ class TestRun:
         )
         runner.cancel()
         assert stop.is_set()
+
+
+class TestMultiAccountConcurrency:
+    """多账号必须同时开刷，不能因为 limit 或某个账号课程多而排队。"""
+
+    def test_collect_logs_in_accounts_in_parallel(self, monkeypatch) -> None:
+        runner = Runner(make_config(), options=FAST, logger=quiet_logger("t-multi-collect"))
+        barrier = threading.Barrier(2, timeout=3)
+
+        def blocking_login(_form):
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                return fakes.FakeResponse({"_code": 1, "msg": "账号登录没有并发"})
+            return fakes.FakeResponse(fakes.login_payload())
+
+        def make_session() -> fakes.FakeSession:
+            session = wire(fakes.FakeSession())
+            session.on(LOGIN_PATH, blocking_login)
+            return session
+
+        sessions = iter([make_session(), make_session()])
+        real_client_for = runner.client_for
+
+        def fake_client_for(user):
+            client = real_client_for(user)
+            client.session = next(sessions)
+            return client
+
+        monkeypatch.setattr(runner, "client_for", fake_client_for)
+        tasks = runner.collect()
+        assert len(tasks) == 2
+        assert {task.user.username for task in tasks} == {"u1", "u2"}
+
+    def test_accounts_study_in_parallel_with_shared_workers(self, monkeypatch) -> None:
+        runner = Runner(make_config(limit=2), options=FAST, logger=quiet_logger("t-multi-run"))
+        barrier = threading.Barrier(2, timeout=3)
+
+        def fake_run_task(task: Task) -> Task:
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                task.status = "failed"
+                task.message = "账号没有并发执行"
+                return task
+            task.status = "done"
+            task.message = "已完成"
+            return task
+
+        monkeypatch.setattr(runner, "run_task", fake_run_task)
+        config = make_config(limit=2)
+        tasks = [
+            Task(user=config.users[0], course=Course(id=1, name="数学")),
+            Task(user=config.users[1], course=Course(id=2, name="物理")),
+        ]
+        summary = runner.run(tasks)
+        assert summary.done == 2
+        assert summary.failed == 0
+
+    def test_tasks_are_ordered_by_account_round_robin(self, monkeypatch) -> None:
+        runner = Runner(make_config(limit=1), options=FAST, logger=quiet_logger("t-fair"))
+        seen = []
+
+        def fake_run_task(task: Task) -> Task:
+            seen.append(task.user.username)
+            task.status = "done"
+            return task
+
+        monkeypatch.setattr(runner, "run_task", fake_run_task)
+        config = make_config(limit=1)
+        tasks = [
+            Task(user=config.users[0], course=Course(id=1, name="数学")),
+            Task(user=config.users[0], course=Course(id=3, name="英语")),
+            Task(user=config.users[1], course=Course(id=2, name="物理")),
+        ]
+        summary = runner.run(tasks)
+        assert summary.done == 3
+        # limit=1 时严格串行，顺序应为 u1、u2、u1，而不是 u1、u1、u2
+        assert seen == ["u1", "u2", "u1"]
+
+    def test_account_parallel_runs_many_accounts_at_once(self, monkeypatch) -> None:
+        users = [
+            {"base_url": "https://example.test", "username": f"u{i}", "password": "p"}
+            for i in range(3)
+        ]
+        config = make_config(limit=1, users=users)
+        runner = Runner(
+            config,
+            options=FAST,
+            logger=quiet_logger("t-account-parallel"),
+            account_parallel=3,
+        )
+        barrier = threading.Barrier(3, timeout=3)
+
+        def fake_run_task(task: Task) -> Task:
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                task.status = "failed"
+                task.message = "3 个账号没有同时执行"
+                return task
+            task.status = "done"
+            return task
+
+        monkeypatch.setattr(runner, "run_task", fake_run_task)
+        tasks = [
+            Task(user=config.users[i], course=Course(id=i + 1, name=f"课{i}"))
+            for i in range(3)
+        ]
+        summary = runner.run(tasks)
+        assert summary.done == 3
+        assert summary.failed == 0
+
+    def test_account_parallel_still_limits_courses_per_account(self, monkeypatch) -> None:
+        config = make_config(limit=2, users=VALID["users"][:1])
+        runner = Runner(
+            config,
+            options=FAST,
+            logger=quiet_logger("t-account-limit"),
+            account_parallel=1,
+        )
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+
+        def fake_run_task(task: Task) -> Task:
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.05)
+            with lock:
+                active -= 1
+            task.status = "done"
+            return task
+
+        monkeypatch.setattr(runner, "run_task", fake_run_task)
+        tasks = [
+            Task(user=config.users[0], course=Course(id=i + 1, name=f"课{i}"))
+            for i in range(5)
+        ]
+        summary = runner.run(tasks)
+        assert summary.done == 5
+        assert peak == 2, f"单账号并发应为 2，实际 {peak}"

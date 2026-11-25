@@ -13,7 +13,7 @@ import sys
 import threading
 from collections import deque
 from logging.handlers import RotatingFileHandler
-from typing import Deque, List, Optional
+from typing import Callable, Deque, List, Optional
 
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -70,7 +70,11 @@ class _StderrHandler(logging.StreamHandler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            super().emit(record)
+            message = self.format(record)
+            # 进度条激活时先清行再打印，避免日志把进度条冲乱
+            from .dashboard import write_line
+
+            write_line(message)
         except UnicodeEncodeError:
             try:
                 stream = self.stream
@@ -94,6 +98,9 @@ class Logger:
         self._logger.propagate = False
         self.buffer = buffer or RingBuffer()
         self._configured = False
+        self._console_handler: Optional[logging.Handler] = None
+        self._listeners: List[Callable[[str], None]] = []
+        self._listener_lock = threading.Lock()
 
         # 构造时就挂上缓冲 handler：这样即使还没 configure()（比如测试里直接用
         # get_logger()），web 面板也能立刻读到日志，而不是一片空白。
@@ -112,6 +119,7 @@ class Logger:
         max_bytes: int = 5 * 1024 * 1024,
         backup_count: int = 3,
         buffer_size: int = DEFAULT_BUFFER_SIZE,
+        console_level: int = logging.INFO,
     ) -> None:
         if self._configured:
             return
@@ -144,9 +152,38 @@ class Logger:
         if console:
             stream_handler = _StderrHandler(sys.stdout)
             stream_handler.setFormatter(formatter)
+            stream_handler.setLevel(console_level)
             self._logger.addHandler(stream_handler)
+            self._console_handler = stream_handler
 
         self._configured = True
+
+    def set_console_level(self, level: int) -> None:
+        """调整终端日志级别；文件日志和 Web 面板不受影响。"""
+        if self._console_handler is not None:
+            self._console_handler.setLevel(level)
+
+    def add_listener(self, callback: Callable[[str], None]) -> None:
+        """注册日志监听器，用于终端实时面板。"""
+        with self._listener_lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def remove_listener(self, callback: Callable[[str], None]) -> None:
+        with self._listener_lock:
+            try:
+                self._listeners.remove(callback)
+            except ValueError:
+                pass
+
+    def _notify(self, message: str) -> None:
+        with self._listener_lock:
+            listeners = list(self._listeners)
+        for callback in listeners:
+            try:
+                callback(message)
+            except Exception:  # pragma: no cover - 面板不能影响业务
+                pass
 
     # -- 输出 ------------------------------------------------------------- #
     def _emit(self, level: int, message: str, *args: object) -> None:
@@ -156,6 +193,7 @@ class Logger:
             except (TypeError, ValueError):
                 message = " ".join([message, *(str(arg) for arg in args)])
         self._logger.log(level, message)
+        self._notify(message)
 
     def info(self, message: str, *args: object) -> None:
         self._emit(logging.INFO, message, *args)
@@ -176,6 +214,7 @@ class Logger:
             except (TypeError, ValueError):
                 message = f"{message} {args}"
         self._logger.exception(message)
+        self._notify(message)
 
     def tail(self, limit: int = 100) -> List[str]:
         return self.buffer.tail(limit)

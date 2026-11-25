@@ -28,6 +28,14 @@ class LoginError(ApiError):
     """登录失败。"""
 
 
+class InvalidCredentialsError(LoginError):
+    """账号或密码错误（可安全地从配置中剔除）。
+
+    与普通 `LoginError` 区分开：系统繁忙、账号锁定、验证码异常等临时性失败
+    不应导致 `--prune-invalid` 误删有效账号。
+    """
+
+
 class CaptchaError(MoocError):
     """验证码获取或识别失败。"""
 
@@ -42,6 +50,7 @@ __all__ = [
     "NetworkError",
     "ApiError",
     "LoginError",
+    "InvalidCredentialsError",
     "CaptchaError",
     "StudyError",
 ]

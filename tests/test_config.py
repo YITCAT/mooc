@@ -11,6 +11,7 @@ from moocpy.config import (
     User,
     dump_config,
     load_config,
+    prune_users,
     split_server,
 )
 
@@ -63,11 +64,29 @@ class TestGlobal:
         g = Global.from_payload({})
         assert g.server == ":10086"
         assert g.limit == 3
+        assert g.threads == 0
+        assert g.prune_invalid is False
+        assert g.whitelist == ()
 
     @pytest.mark.parametrize("limit", [0, -1, None, "abc"])
     def test_invalid_limit_falls_back(self, limit: object) -> None:
         # 原版 limit=0 会零 worker 挂死，这里必须纠正成默认值
         assert Global.from_payload({"limit": limit}).limit == 3
+
+    def test_threads_negative_clamped(self) -> None:
+        assert Global.from_payload({"threads": -3}).threads == 0
+
+    @pytest.mark.parametrize(
+        "value,expected",
+        [
+            (["u1", "u2", "u1"], ("u1", "u2")),
+            ("u1,u2", ("u1", "u2")),
+            ("u1，u2\nu1", ("u1", "u2")),
+            (None, ()),
+        ],
+    )
+    def test_whitelist_parsing(self, value: object, expected: tuple) -> None:
+        assert Global.from_payload({"whitelist": value}).whitelist == expected
 
     def test_host_port(self) -> None:
         g = Global.from_payload({"server": "0.0.0.0:8080"})
@@ -156,3 +175,40 @@ class TestLoadConfig:
         path = tmp_path / "out.json"
         dump_config(config, str(path))
         assert load_config(str(path)).to_payload() == config.to_payload()
+
+
+class TestPruneUsers:
+    def _config(self) -> Config:
+        return Config.from_payload(
+            {
+                "global": {},
+                "users": [
+                    {"base_url": "https://a.test", "username": "u1", "password": "p1"},
+                    {"base_url": "https://a.test", "username": "u2", "password": "p2"},
+                    {"base_url": "https://b.test", "username": "u1", "password": "p3"},
+                ],
+            }
+        )
+
+    def test_removes_only_matching_account(self) -> None:
+        config = self._config()
+        bad = User(base_url="https://a.test", username="u1", password="p1")
+        updated, removed = prune_users(config, [bad])
+        assert removed == 1
+        assert [(u.base_url, u.username) for u in updated.users] == [
+            ("https://a.test", "u2"),
+            ("https://b.test", "u1"),
+        ]
+
+    def test_keeps_all_when_no_match(self) -> None:
+        config = self._config()
+        bad = User(base_url="https://c.test", username="u9", password="x")
+        updated, removed = prune_users(config, [bad])
+        assert removed == 0
+        assert updated.users == config.users
+
+    def test_can_remove_all(self) -> None:
+        config = self._config()
+        updated, removed = prune_users(config, list(config.users))
+        assert removed == 3
+        assert updated.users == ()
