@@ -8,7 +8,7 @@ import re
 import sys
 import threading
 import time
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Union
 
 from . import __version__
 from .app import (
@@ -43,22 +43,128 @@ STATUS_ICON = {
 }
 _PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 
-# ANSI 光标控制：\\\\033[H 回左上；\\\\033[K 清到行尾；\\\\033[{n}A 上移 n 行
-_CUP = "\033[H"
+# ANSI 光标控制：\033[K 清到行尾；\033[{n}A 上移 n 行
 _EL = "\033[K"
 _UP = "\033[{}A"
 _HIDE_CURSOR = "\033[?25l"
 _SHOW_CURSOR = "\033[?25h"
+_BOLD = "\033[1m"
+_WHITE = "\033[97m"
+_ANSI_RE = re.compile(r"\033\[[0-9;?]*[ -/]*[@-~]")
+
+# YITCAT 大字（pyfiglet standard 字体，逐行喷出、逐字母弹出）
+_YITCAT_ART = [
+    r"__   _____ _____ ____    _  _____",
+    r"\ \ / /_ _|_   _/ ___|  / \|_   _|",
+    r" \ V / | |  | || |     / _ \ | |",
+    r"  | |  | |  | || |___ / ___ \| |",
+    r"  |_| |___| |_| \____/_/   \_\_|",
+]
+_BAR_CELLS = 30
+_BAR_FULL = "●"   # GBK 可编码
+_BAR_EMPTY = "◇"  # GBK 可编码
+
+
+def _visible_len(text: str) -> int:
+    """去掉 ANSI 转义后的可见宽度，用于按终端宽度安全截断。"""
+    return len(_ANSI_RE.sub("", text))
+
+
+def _rgb(color: str) -> str:
+    return f"\033[38;2;{color[0]};{color[1]};{color[2]}m"
+
+
+def _rainbow(t: float) -> tuple[int, int, int]:
+    """HSV 彩虹：t∈[0,1] 映射到 RGB，沿进度条铺开形成循环渐变。"""
+    h = (t * 6.0) % 6.0
+    i = int(h)
+    f = h - i
+    table = ((255, int(255 * f), 0), (int(255 * (1 - f)), 255, 0),
+             (0, 255, int(255 * f)), (0, int(255 * (1 - f)), 255),
+             (int(255 * f), 0, 255), (255, 0, int(255 * (1 - f))))
+    return table[i % 6]
+
+
+def _cyan_blue(t: float) -> tuple[int, int, int]:
+    """启动动画的青蓝渐变：从亮青 (0,255,255) 到深蓝 (40,90,255)。"""
+    return (int(40 * t), int(255 - 165 * t), 255)
+
+
+def play_startup_animation(stream=None, version: str = __version__, duration: float = 2.0) -> None:
+    """播放 YITCAT 启动动画：ASCII 大字逐行喷出、逐字母弹出 + 轻微抖动，青蓝渐变。
+
+    全程不可跳过；播完保留画面，后续进度自然显示在下方。非 TTY（重定向/管道）
+    退化为静态大字，避免把 ANSI 控制序列写进日志文件。
+    """
+    stream = stream or sys.stdout
+
+    def w(text: str) -> None:
+        stream.write(text)
+        stream.flush()
+
+    rows = _YITCAT_ART
+    if not getattr(stream, "isatty", lambda: False)():
+        for line in rows:
+            w(line + "\n")
+        w(f"  YITCAT  v{version}  Author: Jay\n\n")
+        return
+
+    w(_HIDE_CURSOR)
+    total_chars = sum(1 for row in rows for ch in row if ch != " ")
+    # 每个字符 2 帧（弹出 + 落定）；末尾留 0.05s 收尾，总时长贴合 duration
+    frames = max(total_chars * 2, 1)
+    step = max(0.002, (max(duration, 0.2) - 0.05) / frames)
+    revealed = ["" for _ in rows]
+    drawn = False
+
+    def draw(highlight: tuple[int, int] | None = None, shift: int = 0) -> None:
+        nonlocal drawn
+        out = _UP.format(len(rows)) if drawn else ""
+        for ri, line in enumerate(revealed):
+            color = _rgb(_cyan_blue(ri / max(len(rows) - 1, 1)))
+            body = line
+            if highlight and highlight[0] == ri and line:
+                pos = min(highlight[1], len(line) - 1)
+                body = (line[:pos] + _BOLD + _WHITE + line[pos] + _RESET
+                        + color + line[pos + 1:])
+            out += _EL + (" " * shift) + color + body + _RESET + "\n"
+        w(out)
+        drawn = True
+
+    for row_index, row in enumerate(rows):
+        for ch in row:
+            revealed[row_index] += ch
+            if ch == " ":
+                continue
+            pos = len(revealed[row_index]) - 1
+            # 弹出：最新字母加粗高亮，整行轻微右移 1 列（抖动）
+            draw((row_index, pos), shift=1)
+            time.sleep(step)
+            draw((row_index, pos), shift=0)
+            time.sleep(step)
+
+    draw()  # 落定：取消全部高亮
+    w(_EL)
+    w(_rgb(_cyan_blue(0.0)) + f"  YITCAT  v{version}" + _RESET + "\n")
+    w(_rgb(_cyan_blue(0.5)) + "  Author: Jay" + _RESET + "\n\n")
+    w(_SHOW_CURSOR)
+    # 动画画面保留在屏幕上，不清除、不回卷，进度直接显示在下方。
 
 
 def _progress_bar(detail: str) -> str:
-    """从详情里提取百分比，生成全 ASCII 文本进度条（GBK 终端安全）。"""
+    """从详情提取百分比，生成 30 格圆点/菱形彩虹进度条（GBK 安全）。"""
     match = _PCT_RE.search(detail)
     if not match:
         return ""
-    pct = float(match.group(1))
-    filled = max(0, min(20, int(pct / 5)))
-    return f"[{'#' * filled}{'.' * (20 - filled)}] {pct:>5.1f}%"
+    pct = max(0.0, min(100.0, float(match.group(1))))
+    filled = int(round(pct / 100.0 * _BAR_CELLS))
+    cells = []
+    for i in range(_BAR_CELLS):
+        if i < filled:
+            cells.append(_rgb(_rainbow(i / _BAR_CELLS)) + _BAR_FULL)
+        else:
+            cells.append(_BAR_EMPTY)
+    return "".join(cells) + _RESET + f" {pct:>5.1f}%"
 
 
 def _coerce(data: Union[str, AccountLine, Dict[str, str]]) -> AccountLine:
@@ -114,15 +220,18 @@ class Console:
         icon = STATUS_ICON.get(row.status, ".")
         color = _COLOR.get(row.status, "")
         head = f"{icon} {row.status}"
-        text = f"{color}{head}{_RESET} {row.username:<13}{(row.name or row.username):<9} "
         bar = _progress_bar(row.detail)
-        if bar:
-            text += f"\033[94m{bar}{_RESET} "
-        text += row.detail
-        # 截断到终端宽度：超长会自动换行，破坏行数计算
+        # 有进度条时，详情里的百分比已由进度条呈现，去掉以免重复
+        detail = _PCT_RE.sub("", row.detail).strip() if bar else row.detail
+        prefix = f"{color}{head}{_RESET} {row.username:<13}{(row.name or row.username):<9} "
+        bar_text = (bar + " ") if bar else ""
+        text = prefix + bar_text + detail
+        # 按「可见宽度」截断到终端宽度（ANSI 色码不计入），超长换行会破坏行数计算
         width = self._width()
-        if width > 20 and len(text) > width:
-            text = text[: width - 1]
+        if width > 20 and _visible_len(text) > width:
+            # 保留状态、学号、姓名与进度条，只截断末尾详情，颜色不丢失
+            room = width - 1 - _visible_len(prefix + bar_text)
+            text = prefix + bar_text + detail[: max(room, 0)]
         return text
 
     def _redraw(self, force: bool = False) -> None:
@@ -286,6 +395,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # 启动动画：读账号表之前播放，保留画面，进度显示在下方
+    try:
+        play_startup_animation()
+    except KeyboardInterrupt:
+        print()
+        return 130
     try:
         accounts = read_accounts(args.file)
     except (FileNotFoundError, ValueError) as exc:

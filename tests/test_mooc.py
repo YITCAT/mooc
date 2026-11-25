@@ -88,6 +88,52 @@ def test_console_ansi_in_place_refresh():
     assert "17/17" not in out.split("总计")[0].replace("\033[K", "")[-40:]  # 终态行已清除
 
 
+def test_startup_animation_static_when_not_tty():
+    """非 TTY 下退化为静态大字：不写 ANSI 控制序列，仍显示 YITCAT 与版本作者。"""
+    from mooc.cli import play_startup_animation
+
+    stream = io.StringIO()
+    play_startup_animation(stream=stream, duration=0.01)
+    out = stream.getvalue()
+    assert "\033[" not in out          # 日志里不混入转义序列
+    assert "YITCAT" in out
+    assert "Jay" in out
+
+
+def test_startup_animation_tty_uses_cursor_control():
+    """TTY 下逐字母弹出：有光标隐藏/恢复与上移重绘，且播完保留画面。"""
+    from mooc.cli import play_startup_animation
+
+    class FakeTTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    stream = FakeTTY()
+    play_startup_animation(stream=stream, duration=0.05)
+    out = stream.getvalue()
+    assert "\033[?25l" in out and "\033[?25h" in out   # 隐藏/恢复光标
+    assert "\033[A" in out or "\033[5A" in out         # 上移重绘
+    assert "\033[38;2;" in out                         # 青蓝真彩渐变
+    assert "Author: Jay" in out
+    assert not out.rstrip().endswith("\033[0m") or "Jay" in out
+
+
+def test_progress_bar_is_thirty_rainbow_cells():
+    """进度条为 30 格圆点/菱形、彩虹渐变，且 GBK 终端可编码。"""
+    from mooc.cli import _BAR_CELLS, _BAR_EMPTY, _BAR_FULL, _progress_bar, _visible_len
+
+    bar = _progress_bar("44.0% 节点 8/17")
+    assert bar.endswith("  44.0%")
+    visible = bar.replace("\033[0m", "")
+    assert visible.count(_BAR_FULL) == round(0.44 * _BAR_CELLS)
+    assert visible.count(_BAR_EMPTY) == _BAR_CELLS - round(0.44 * _BAR_CELLS)
+    assert "\033[38;2;" in bar          # 真彩彩虹
+    for ch in (_BAR_FULL, _BAR_EMPTY):
+        ch.encode("gbk")                # 不抛 UnicodeEncodeError
+    assert _visible_len(bar) == _BAR_CELLS + len("  44.0%")
+    assert _progress_bar("登录中") == ""  # 无百分比不画进度条
+
+
 def test_cli_short_options_and_aliases(tmp_path):
     """短选项为主，长选项与中文别名保持兼容。"""
     from mooc.cli import build_parser
