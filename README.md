@@ -44,6 +44,8 @@ source .venv/bin/activate && pip install -r requirements.txt
 
 ## 用法
 
+命令行以**短选项为主**，长选项与中文别名都兼容（例如 `-w` = `--workers` = `--并行`）。
+
 ```bash
 # 全部账号开刷（默认最多 20 个账号并行）
 python main2.py
@@ -51,33 +53,36 @@ python main2.py
 # 指定并行账号数（账号内始终单线程）
 python main2.py -w 30
 
-# 优先刷指定学号（逗号分隔，中文逗号也可以）
-python main2.py --whitelist 20260021001,20260021002
+# 优先刷指定学号（逗号或中文逗号分隔）
+python main2.py -l 20260021001,20260021002
 
 # 只列账号，不登录不刷课
-python main2.py --dry-run
+python main2.py -d
 
-# 自定义账号表 / 心跳节奏 / 状态文件
-python main2.py -f 账号密码.xlsx --interval 10 --step 10 --state .moocpy-state.json
+# 换账号表 + 自定义节奏（短选项组合）
+python main2.py -f 名单.csv -w 10 -i 8 -t 10
 ```
 
 Windows 用户也可以直接双击 `scripts/run.bat`。
 
 ### 参数
 
-| 参数 | 说明 |
-| --- | --- |
-| `-f, --file` | 账号表路径，默认 `账号密码.xlsx` |
-| `-w, --workers` | 并行账号数，默认自动（最多 20） |
-| `--base-url` | 站点地址，默认 `https://yit.xinghanjjkj.com` |
-| `--school-id` | 学校 ID，默认 0 |
-| `--whitelist` | 优先刷课的学号，逗号分隔 |
-| `--interval` | 心跳间隔秒数，默认 10 |
-| `--step` | 每次心跳的 studyTime 增量，默认 10 |
-| `--max-restarts` | 单节点失败重试次数，默认 3 |
-| `--state` | 断点续传文件，默认 `.moocpy-state.json` |
-| `--no-resume` | 忽略断点续传记录，全部重刷 |
-| `--dry-run` | 只列账号，不登录不刷课 |
+| 短选项 | 长选项 / 中文别名 | 说明 |
+| --- | --- | --- |
+| `-f` | `--file` / `--账号表` | 账号表路径，默认 `账号密码.xlsx` |
+| `-w` | `--workers` / `--并行` | 并行账号数，默认自动（最多 20） |
+| `-l` | `--whitelist` / `--白名单` | 优先刷课的学号，逗号分隔 |
+| `-u` | `--url` / `--base-url` / `--站点` | 站点地址，默认 `https://yit.xinghanjjkj.com` |
+| `-s` | `--school` / `--school-id` / `--学校` | 学校 ID，默认 0 |
+| `-i` | `--interval` / `--间隔` | 心跳间隔秒数，默认 10 |
+| `-t` | `--step` / `--步长` | 每次心跳的 studyTime 增量，默认 10 |
+| `-r` | `--restarts` / `--max-restarts` / `--重试` | 单节点失败重试次数，默认 3 |
+| `-S` | `--state` / `--状态` | 断点续传文件，默认 `.moocpy-state.json` |
+| `-n` | `--no-resume` / `--重刷` | 忽略断点续传记录，全部重刷 |
+| `-d` | `--dry-run` / `--试运行` | 只列账号，不登录不刷课 |
+| `-V` | `--version` | 显示版本号并退出 |
+
+`python main2.py -h` 可查看完整帮助。
 
 ## 断点续传与失败记录
 

@@ -60,6 +60,21 @@ def test_console_tty_uses_in_place_refresh():
     assert "line2" in text and "done" in text and "sum" in text
 
 
+def test_cli_short_options_and_aliases(tmp_path):
+    """短选项为主，长选项与中文别名保持兼容。"""
+    import main2
+
+    parser = main2.build_parser()
+    short = parser.parse_args(["-w", "5", "-l", "a,b", "-d"])
+    assert (short.workers, short.whitelist, short.dry_run) == (5, "a,b", True)
+
+    long = parser.parse_args(["--workers", "3", "--whitelist", "c", "--dry-run"])
+    assert (long.workers, long.whitelist, long.dry_run) == (3, "c", True)
+
+    chinese = parser.parse_args(["--并行", "2", "--白名单", "d", "--试运行"])
+    assert (chinese.workers, chinese.whitelist, chinese.dry_run) == (2, "d", True)
+
+
 def test_runner_dry_run_and_invalid_persistence(tmp_path):
     from moocpy2.client import StudyOptions
 

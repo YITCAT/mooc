@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """moocpy2 — 精简版英华学堂刷课工具入口。
 
-用法：
-    python main2.py                       # 读 账号密码.xlsx，全部账号开刷
-    python main2.py -w 30                 # 30 个账号并行（账号内仍串行）
-    python main2.py --whitelist 20260021001,20260021002
-    python main2.py --dry-run             # 只列账号，不登录不刷课
+常用（短选项为主）：
+    python main2.py                     # 读 账号密码.xlsx，全部账号开刷
+    python main2.py -w 30               # 30 个账号并行（账号内仍串行）
+    python main2.py -l 20260021001      # 只刷指定学号
+    python main2.py -d                  # 只列账号，不登录不刷课
 """
 
 from __future__ import annotations
@@ -23,37 +23,72 @@ from moocpy2.state import DEFAULT_STATE_FILE, ResumeState
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
+        prog="main2.py",
         description="moocpy2 — 精简版英华学堂刷课（账号内串行，账号间并行）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "示例:\n"
-            "  python main2.py --dry-run\n"
-            "  python main2.py -w 30\n"
-            "  python main2.py --whitelist 20260021001,20260021002\n"
+            "常用示例（短选项为主）:\n"
+            "  -w 30                       30 个账号并行\n"
+            "  -l 20260021001,20260021002  优先刷指定学号\n"
+            "  -d                          只列账号，不登录不刷课\n"
+            "  -f 名单.csv -w 10           换账号表并指定并行数\n"
+            "\n"
+            "所有长选项与旧写法均可用，例如 --workers 等价于 -w，\n"
+            "也可以用中文别名：--账号表 / --并行 / --白名单 / --试运行。\n"
         ),
     )
-    parser.add_argument("--version", action="version", version=f"moocpy2 {__version__}")
+
+    # 短选项为主：短参数写在前面，长参数与中文别名作为兼容。
     parser.add_argument(
-        "-f", "--file", default=DEFAULT_ACCOUNTS_FILE,
-        help=f"账号表路径（默认 {DEFAULT_ACCOUNTS_FILE}）",
+        "-V", "--version", action="version", version=f"moocpy2 {__version__}",
+        help="显示版本号并退出",
     )
-    parser.add_argument("-w", "--workers", type=int, default=0,
-                        help="并行账号数（默认自动，账号内始终单线程）")
-    parser.add_argument("--base-url", default="https://yit.xinghanjjkj.com",
-                        help="站点地址")
-    parser.add_argument("--school-id", type=int, default=0, help="学校 ID")
-    parser.add_argument("--whitelist", default="",
-                        help="优先刷课的学号，逗号分隔")
-    parser.add_argument("--interval", type=float, default=10.0,
-                        help="心跳间隔秒数（默认 10）")
-    parser.add_argument("--step", type=int, default=10,
-                        help="每次心跳的 studyTime 增量（默认 10）")
-    parser.add_argument("--max-restarts", type=int, default=3,
-                        help="单节点失败重试次数（默认 3）")
-    parser.add_argument("--state", default=DEFAULT_STATE_FILE,
-                        help=f"断点续传文件（默认 {DEFAULT_STATE_FILE}）")
-    parser.add_argument("--no-resume", action="store_true", help="忽略断点续传记录")
-    parser.add_argument("--dry-run", action="store_true", help="只列账号，不登录不刷课")
+    parser.add_argument(
+        "-f", "--file", "--账号表", dest="file", metavar="路径",
+        default=DEFAULT_ACCOUNTS_FILE,
+        help=f"账号表路径（默认 %(default)s）",
+    )
+    parser.add_argument(
+        "-w", "--workers", "--并行", dest="workers", metavar="N", type=int,
+        default=0, help="并行账号数（默认自动，最多 20；账号内始终单线程）",
+    )
+    parser.add_argument(
+        "-l", "--whitelist", "--白名单", dest="whitelist", metavar="学号,学号",
+        default="", help="优先刷课的学号，逗号或中文逗号分隔",
+    )
+    parser.add_argument(
+        "-u", "--url", "--base-url", "--站点", dest="base_url", metavar="地址",
+        default="https://yit.xinghanjjkj.com", help="站点地址",
+    )
+    parser.add_argument(
+        "-s", "--school", "--school-id", "--学校", dest="school_id", metavar="ID",
+        type=int, default=0, help="学校 ID（默认 %(default)s）",
+    )
+    parser.add_argument(
+        "-i", "--interval", "--间隔", dest="interval", metavar="秒",
+        type=float, default=10.0, help="心跳间隔秒数（默认 %(default)s）",
+    )
+    parser.add_argument(
+        "-t", "--step", "--步长", dest="step", metavar="N",
+        type=int, default=10, help="每次心跳的 studyTime 增量（默认 %(default)s）",
+    )
+    parser.add_argument(
+        "-r", "--restarts", "--max-restarts", "--重试", dest="max_restarts",
+        metavar="N", type=int, default=3,
+        help="单节点失败重试次数（默认 %(default)s）",
+    )
+    parser.add_argument(
+        "-S", "--state", "--状态", dest="state", metavar="路径",
+        default=DEFAULT_STATE_FILE, help="断点续传文件（默认 %(default)s）",
+    )
+    parser.add_argument(
+        "-n", "--no-resume", "--重刷", dest="no_resume", action="store_true",
+        help="忽略断点续传记录，全部重刷",
+    )
+    parser.add_argument(
+        "-d", "--dry-run", "--试运行", dest="dry_run", action="store_true",
+        help="只列账号，不登录不刷课",
+    )
     return parser
 
 
