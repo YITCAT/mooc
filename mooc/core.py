@@ -224,6 +224,8 @@ class StudyOptions:
     heartbeat_interval: float = 3.0
     heartbeat_step: int = 3
     max_restarts: int = 3
+    poll_every: int = 3      # 每 N 次心跳才查一次服务端进度（估算填补间隙）
+    jitter: float = 0.3      # 心跳间隔抖动比例，避免整齐的请求节律
     stop_event: Optional[Any] = None
     solver: Optional[Callable[[bytes], str]] = None
     log: Optional[Callable[[str], None]] = None
@@ -407,6 +409,8 @@ class YingHua:
             study_id = 0
             errors = 0
             first = True
+            heartbeats = 0
+            poll_every = max(1, self.options.poll_every)
             while first or not self._progress.finished:
                 first = False
                 if self._stopped():
@@ -416,8 +420,22 @@ class YingHua:
                     if new_id is not None:
                         study_id = new_id
                     errors = 0
-                    # 内联进度检查：替代旧版的独立轮询线程
-                    self._progress = self.get_progress(node.id)
+                    heartbeats += 1
+                    # 进度降频：每 N 次心跳才真查一次服务端，其余用 studyTime/duration
+                    # 估算百分比填补间隙——服务端请求量降到 1/N，进度条依旧平滑。
+                    # 首次、无时长信息、或 studyTime 追平日强制作真查以校准/确认完成。
+                    duration = self._progress.duration
+                    due = (
+                        heartbeats == 1                 # 节点开头真查一次，拿到准确时长
+                        or heartbeats % poll_every == 0
+                        or duration <= 0
+                        or study_time >= duration       # 追平服务端时长时必查，确认完成
+                    )
+                    if due:
+                        self._progress = self.get_progress(node.id)
+                    else:
+                        pct = min(99.0, study_time / duration * 100.0)
+                        self._progress = ProgressInfo(False, pct, duration)
                     self._emit(
                         f"  [{node.name}] {self._progress.percent:.0f}% "
                         f"(studyId={study_id})"
@@ -475,11 +493,16 @@ class YingHua:
         return stop is not None and stop.is_set()
 
     def _sleep(self) -> None:
+        # 抖动：间隔在 ±jitter 范围内随机浮动，平均仍等于 heartbeat_interval，
+        # 保持 studyTime 与真实时间 1:1，同时避免所有账号整齐节律被风控识别。
+        jitter = max(0.0, min(1.0, self.options.jitter))
+        delay = self.options.heartbeat_interval * (1.0 + random.uniform(-jitter, jitter))
+        delay = max(0.1, delay)
         stop = self.options.stop_event
         if stop is not None:
-            stop.wait(self.options.heartbeat_interval)
+            stop.wait(delay)
         else:
-            time.sleep(self.options.heartbeat_interval)
+            time.sleep(delay)
 
     def close(self) -> None:
         try:

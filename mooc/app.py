@@ -38,6 +38,7 @@ class AccountLine:
 
 
 DEFAULT_ACCOUNTS_FILE = "账号密码.xlsx"
+MAX_AUTO_WORKERS = 128  # 自动并行上限：单机高并发账号数
 
 _USERNAME_ALIASES = ("学号", "账号", "用户名", "username", "user", "编号")
 _NAME_ALIASES = ("姓名", "名字", "name")
@@ -377,6 +378,8 @@ class Runner:
             heartbeat_interval=self.options.heartbeat_interval,
             heartbeat_step=self.options.heartbeat_step,
             max_restarts=self.options.max_restarts,
+            poll_every=self.options.poll_every,
+            jitter=self.options.jitter,
             stop_event=self.stop_event,
             solver=self.options.solver,
             log=log,
@@ -455,7 +458,7 @@ class Runner:
     def run(self) -> Dict[str, AccountResult]:
         pending = self._prepare()
 
-        workers = max(1, self.workers) if self.workers > 0 else max(1, min(32, len(pending)))
+        workers = max(1, self.workers) if self.workers > 0 else max(1, min(MAX_AUTO_WORKERS, len(pending)))
         old_handler = self._install_signal_handler()
         try:
             if pending:

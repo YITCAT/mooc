@@ -436,7 +436,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-w", "--workers", "--并行", dest="workers", metavar="N", type=int,
-        default=0, help="并行账号数（默认自动，最多 32；账号内始终单线程）",
+        default=0, help="并行账号数（默认自动，最多 128；账号内始终单线程）",
     )
     parser.add_argument(
         "-l", "--whitelist", "--白名单", dest="whitelist", metavar="学号,学号",
@@ -457,6 +457,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-t", "--step", "--步长", dest="step", metavar="N",
         type=int, default=3, help="每次心跳的 studyTime 增量（默认 %(default)s，与间隔 1:1）",
+    )
+    parser.add_argument(
+        "-p", "--poll-every", "--查进度", dest="poll_every", metavar="N",
+        type=int, default=3,
+        help="每 N 次心跳查一次服务端进度，其余用估算（默认 %(default)s，降低请求量）",
+    )
+    parser.add_argument(
+        "-j", "--jitter", "--抖动", dest="jitter", metavar="比例",
+        type=float, default=0.3,
+        help="心跳间隔抖动比例，平均不变（默认 %(default)s，0=关闭）",
     )
     parser.add_argument(
         "-r", "--restarts", "--max-restarts", "--重试", dest="max_restarts",
@@ -502,6 +512,8 @@ def main(argv: list[str] | None = None) -> int:
         heartbeat_interval=args.interval,
         heartbeat_step=args.step,
         max_restarts=args.max_restarts,
+        poll_every=args.poll_every,
+        jitter=args.jitter,
     )
     # 总进度条以账号总数为分母；每账号一条 tqdm 进度条，刷新间隔 1 秒。
     console = Console(total=len(accounts), mininterval=1.0)
