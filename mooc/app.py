@@ -378,8 +378,6 @@ class Runner:
             heartbeat_interval=self.options.heartbeat_interval,
             heartbeat_step=self.options.heartbeat_step,
             max_restarts=self.options.max_restarts,
-            poll_every=self.options.poll_every,
-            jitter=self.options.jitter,
             stop_event=self.stop_event,
             solver=self.options.solver,
             log=log,

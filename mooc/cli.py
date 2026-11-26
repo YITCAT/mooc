@@ -452,21 +452,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-i", "--interval", "--间隔", dest="interval", metavar="秒",
-        type=float, default=3.0, help="心跳间隔秒数（默认 %(default)s，与步长保持 1:1 最安全）",
+        type=float, default=10.0, help="心跳间隔秒数（默认 %(default)s，与步长保持 1:1 最安全）",
     )
     parser.add_argument(
         "-t", "--step", "--步长", dest="step", metavar="N",
-        type=int, default=3, help="每次心跳的 studyTime 增量（默认 %(default)s，与间隔 1:1）",
-    )
-    parser.add_argument(
-        "-p", "--poll-every", "--查进度", dest="poll_every", metavar="N",
-        type=int, default=3,
-        help="每 N 次心跳查一次服务端进度，其余用估算（默认 %(default)s，降低请求量）",
-    )
-    parser.add_argument(
-        "-j", "--jitter", "--抖动", dest="jitter", metavar="比例",
-        type=float, default=0.3,
-        help="心跳间隔抖动比例，平均不变（默认 %(default)s，0=关闭）",
+        type=int, default=10, help="每次心跳的 studyTime 增量（默认 %(default)s，与间隔 1:1）",
     )
     parser.add_argument(
         "-r", "--restarts", "--max-restarts", "--重试", dest="max_restarts",
@@ -512,8 +502,6 @@ def main(argv: list[str] | None = None) -> int:
         heartbeat_interval=args.interval,
         heartbeat_step=args.step,
         max_restarts=args.max_restarts,
-        poll_every=args.poll_every,
-        jitter=args.jitter,
     )
     # 总进度条以账号总数为分母；每账号一条 tqdm 进度条，刷新间隔 1 秒。
     console = Console(total=len(accounts), mininterval=1.0)
