@@ -21,7 +21,7 @@
 ## 环境要求与安装
 
 - Python 3.9+
-- 依赖：`requests`、`openpyxl`
+- 依赖：`requests`、`openpyxl`、`tqdm`
 
 ```bash
 python -m venv .venv
@@ -30,6 +30,26 @@ python -m venv .venv
 # Linux / macOS
 source .venv/bin/activate && pip install -r requirements.txt
 ```
+
+## 构建 exe（无需开发环境的机器也能运行）
+
+项目自带构建脚本，使用**项目虚拟环境 .venv** 里的 Python 和依赖打包，产物是单文件 exe，目标机器不需要装 Python 或任何库。
+
+```bat
+:: Windows：双击 build.bat，或命令行执行
+build.bat
+```
+
+```bash
+# 等同于
+.venv\Scripts\python.exe build.py
+```
+
+- 构建依赖：`.venv` 里需装 `pyinstaller`（一次即可）：`.venv\Scripts\python.exe -m pip install pyinstaller`
+- 产物：`dist\mooc.exe`（约 12 MB），已内含 requests / openpyxl / tqdm
+- 使用：把 `dist\mooc.exe` 和 `账号密码.xlsx` 放到**同一目录**直接运行，例如 `mooc.exe -w 10`
+- 账号表含隐私数据，**不会**被打进 exe，需自行放到 exe 旁边
+- 脚本会自动检查虚拟环境、拒绝用系统 Python 构建；中间产物在 `build\`，均在 git 忽略列表中
 
 ## 账号表
 
