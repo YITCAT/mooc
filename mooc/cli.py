@@ -366,6 +366,15 @@ class Console:
                 # 采样显示当前进度，绝不往下堆。
                 self._log_line(self._row_text(self._bars[key]))
 
+    def set_initial_done(self, n: int) -> None:
+        """断点续传已完成的账号：开局就计入总进度，否则总数永远到不了 100%。"""
+        with self._lock:
+            done = max(0, min(int(n), self._overall_total))
+            self._done_count = done
+            if self._overall is not None:
+                self._overall.n = done  # 直接置位，不计入本次速率
+            self._redraw(force=True)
+
     def finish(self, key: str, data) -> None:
         """账号结束：移出活动区；明细交给结果文件，屏幕不留痕。"""
         with self._lock:

@@ -455,6 +455,10 @@ class Runner:
 
     def run(self) -> Dict[str, AccountResult]:
         pending = self._prepare()
+        # _prepare 已把断点续传跳过的账号放进 results；开局就把它们计入总进度，
+        # 否则总进度条从 0 起算，跑完所有待办也到不了 100%。
+        already_done = sum(1 for r in self.results.values() if r.status == "skipped")
+        self.console.set_initial_done(already_done)
 
         workers = max(1, self.workers) if self.workers > 0 else max(1, min(MAX_AUTO_WORKERS, len(pending)))
         old_handler = self._install_signal_handler()
