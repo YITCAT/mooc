@@ -18,6 +18,7 @@ import shutil
 import sys
 import threading
 import time
+import unicodedata
 from typing import Dict, List, Optional, Union
 
 from tqdm import tqdm as _Tqdm
@@ -80,9 +81,33 @@ _YITCAT_ART = [
 ]
 
 
-def _visible_len(text: str) -> int:
-    """去掉 ANSI 转义后的可见宽度，用于按终端宽度安全截断。"""
-    return len(_ANSI_RE.sub("", text))
+def _display_width(text: str) -> int:
+    """显示宽度：中文/全角字符占 2 列，其余占 1 列（忽略 ANSI 转义）。"""
+    return sum(
+        2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        for ch in _ANSI_RE.sub("", text)
+    )
+
+
+def _truncate_width(text: str, limit: int) -> str:
+    """按显示宽度截断文本：ANSI 转义序列宽度算 0 且原样保留，不切断颜色。"""
+    out = ""
+    used = 0
+    i = 0
+    while i < len(text):
+        match = _ANSI_RE.match(text, i)
+        if match:
+            out += match.group(0)
+            i = match.end()
+            continue
+        ch = text[i]
+        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if used + w > limit:
+            break
+        out += ch
+        used += w
+        i += 1
+    return out
 
 
 def _rgb(color: str) -> str:
@@ -283,7 +308,12 @@ class Console:
 
     def _cell(self, row: AccountLine) -> str:
         text = self._cell_text(row)
-        cell = text[:self._MIN_CELL].ljust(self._MIN_CELL)
+        # 按「显示列」而非字符数填充：中文是宽字符，一个顶两列，
+        # 否则 3 个 cell 会超出终端宽度导致自动换行、光标上移错位、行数越来越多。
+        cell = _truncate_width(text, self._MIN_CELL)
+        pad = self._MIN_CELL - _display_width(cell)
+        if pad > 0:
+            cell = cell + " " * pad
         if not self._tty:
             return cell
         color = _STATUS_ANSI.get(row.status, "\033[96m")
@@ -307,13 +337,16 @@ class Console:
             return
         self._last_render = now
         # 把活动账号打包成每行 _PER_LINE 个，宽度不足时自动降为 1。
-        per_line = self._PER_LINE if self._width() >= self._MIN_CELL * self._PER_LINE else 1
+        # 每行 3 人需要 3*28 + 2 个 " | " = 90 显示列，低于此宽度自动降为 1 人/行。
+        per_line = self._PER_LINE if self._width() >= self._MIN_CELL * self._PER_LINE + 6 else 1
         order = list(self._order)
         lines: List[str] = []
         if self._overall is not None:
             self._overall.n = self._done_count
-            self._overall.ncols = self._width()
-            lines.append(str(self._overall).replace("\n", " "))
+            # tqdm 用 len() 算宽度，中文「总进度」多占 3 列 → 按多出的显示宽度收紧 ncols
+            extra = _display_width(self._overall.desc) - len(self._overall.desc)
+            self._overall.ncols = max(20, self._width() - extra)
+            lines.append(_truncate_width(str(self._overall).replace("\n", " "), self._width()))
         else:
             lines.append(self._overall_text())
         for i in range(0, len(order), per_line):
