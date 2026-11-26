@@ -416,12 +416,11 @@ class YingHua:
                     if new_id is not None:
                         study_id = new_id
                     errors = 0
-                    # 每次心跳都查服务端真值：显示的就是服务端真实进度，
-                    # 不用本地估算顶替，避免进度条虚高、重跑时又掉回真值。
+                    # 每次心跳都查服务端真值：显示的就是服务端当前节点的真实进度，
+                    # 换节点归零是正常现象，绝不本地锁定或估算（避免 90%→73% 的虚假回退）。
                     self._progress = self.get_progress(node.id)
                     self._emit(
-                        f"  [{node.name}] {self._progress.percent:.0f}% "
-                        f"(studyId={study_id})"
+                        f"节点 {self._progress.percent:.0f}% [{node.name}]"
                     )
                 except NetworkError as exc:
                     errors += 1

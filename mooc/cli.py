@@ -1,9 +1,10 @@
-"""命令行入口 + 终端显示（tqdm 进度条 + ANSI 光标控制，严格原地刷新）。
+"""命令行入口 + 终端显示（tqdm 总进度条 + 密集短行 + ANSI 原地刷新）。
 
-- 每个正在并行的账号一条 tqdm 进度条，完成即移出，不堆叠、不留痕。
-- 顶部一条总进度条（已完成账号数 / 总数，带速率与 ETA）。
-- 刷新由 tqdm 负责计数/速率/ETA，绘制由本模块用 ANSI 光标上移 + 清行统一完成，
-  在 VS Code 等集成终端里也能保证「原位置刷新」。
+- 顶部一条 tqdm 总进度条（已完成账号数 / 总数，只显示人数和百分比）。
+- 下面把正在并行的账号打包成「每行 2-3 人」的紧凑短行，
+  每人显示：状态图标 + 姓名 + 当前节点真实百分比 + 节点 x/y，完成即消失。
+- 绘制由本模块用 ANSI 光标上移 + 清行统一完成，在 VS Code 等集成终端里
+  也能保证「原位置刷新」。
 - 输出被重定向（非 TTY）时自动降级为普通日志，不写任何控制字符。
 """
 
@@ -34,14 +35,15 @@ from .core import StudyOptions
 
 
 # 状态 → tqdm 颜色（tqdm.Bar.COLOURS 支持的名字）
-_STATUS_COLOR = {
-    "等待": "white",
-    "刷课中": "cyan",
-    "完成": "green",
-    "跳过": "yellow",
-    "失败": "red",
-    "密码错": "red",
-    "已中断": "yellow",
+# 状态 → ANSI 颜色（直接写终端，不依赖 tqdm 的 8 色调色板）
+_STATUS_ANSI = {
+    "等待": "\033[37m",     # 白
+    "刷课中": "\033[96m",   # 青
+    "完成": "\033[92m",     # 绿
+    "跳过": "\033[93m",     # 黄
+    "失败": "\033[91m",     # 红
+    "密码错": "\033[91m",   # 红
+    "已中断": "\033[93m",   # 黄
 }
 STATUS_ICON = {
     "等待": "[.]",
@@ -51,8 +53,7 @@ STATUS_ICON = {
     "失败": "[x]",
     "密码错": "[!]",
 }
-# tqdm 的 ascii 字符集：charset[0] 为空心、charset[-1] 为实心。
-# 用 "-=" 得到彩色虚线条 "====-----"，且全是 GBK 可编码的 ASCII 字符。
+# tqdm 总进度条用 "-=" 得到彩色虚线，且全是 GBK 可编码的 ASCII 字符。
 _BAR_CHARSET = "-="
 _PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 _NODES_RE = re.compile(r"(?:节点\s*)?(\d+)\s*/\s*(\d+)\s*(?:节点)?")
@@ -198,12 +199,18 @@ class _Bar(_Tqdm):
 
 
 class Console:
-    """tqdm 进度条 + ANSI 严格原地刷新。
+    """tqdm 总进度条 + 密集短行 + ANSI 严格原地刷新。
 
-    - 顶部一条总进度条，下面每个正在并行的账号一条独立 tqdm 条。
-    - 账号完成/失败立即移出活动区（leave=False），明细写结果文件，屏幕不留痕。
+    - 顶部一条总进度条（已完成账号数 / 总数）。
+    - 下面把正在并行的账号打包成「每行 2-3 人」的紧凑短行，
+      每人显示：状态图标 + 姓名 + 百分比 + 节点 x/y，完成即移出。
+    - 刷新速率、真实进度、速率/ETA 全部来自服务端真值，不本地估算。
     - 非 TTY 自动降级为普通日志：不输出任何 ANSI 控制字符。
     """
+
+    # 一行放几个账号（终端宽度不足时自动降为 1）
+    _PER_LINE = 3
+    _MIN_CELL = 28
 
     def __init__(self, stream=None, total: int = 0, mininterval: float = 1.0) -> None:
         self._stream = stream or sys.stdout
@@ -211,16 +218,21 @@ class Console:
         self._lock = threading.RLock()
         self._order: List[str] = []
         self._rows: Dict[str, AccountLine] = {}
-        self._bars: Dict[str, _Bar] = {}
         self._printed = 0  # 当前屏幕上活动区占用的行数
         self._cursor_hidden = False
         self._mininterval = max(0.0, float(mininterval))
+        self._last_render = 0.0
         self._overall_total = max(0, int(total))
         self._overall: Optional[_Bar] = None
         self._done_count = 0
+        self._final_counts: Dict[str, int] = {}
         if self._overall_total:
-            self._overall = self._new_bar(
-                total=self._overall_total, unit="人", desc="总进度", colour="green"
+            # 总进度条：自定义格式，只显示人数和百分比，去掉速率与 ETA。
+            self._overall = _Bar(
+                total=self._overall_total, unit="人", desc="总进度", colour="green",
+                ascii=_BAR_CHARSET, mininterval=self._mininterval,
+                ncols=self._width(), miniters=1,
+                bar_format="{desc}: {n_fmt}/{total_fmt} |{bar}| {percentage:3.0f}%",
             )
 
     # ---------- 基础输出 ----------
@@ -239,55 +251,53 @@ class Console:
         except Exception:
             return 100
 
-    def _colour(self, row: AccountLine) -> Optional[str]:
-        return _STATUS_COLOR.get(row.status, "cyan") if self._tty else None
-
-    def _new_bar(self, *, total: int, unit: str, desc: str, colour: Optional[str]) -> _Bar:
-        return _Bar(
-            total=total, unit=unit, desc=desc, colour=colour,
-            ascii=_BAR_CHARSET, mininterval=self._mininterval,
-            ncols=self._width(), miniters=1,
-        )
-
-    @staticmethod
-    def _desc(row: AccountLine) -> str:
-        icon = STATUS_ICON.get(row.status, ".")
-        return f"{icon}{row.username} {(row.name or row.username)}"
-
-    @staticmethod
-    def _postfix(row: AccountLine) -> str:
-        """学号+姓名由 desc 承担；这里放课程/节点、重试、状态详情。"""
-        detail = row.detail.strip()
-        parts: List[str] = []
-        node = _NODE_NAME_RE.match(detail)
-        if node:
-            parts.append(node.group(1))
-        nodes = _NODES_RE.search(detail)
-        if nodes:
-            parts.append(f"节点 {nodes.group(1)}/{nodes.group(2)}")
-        retry = _RETRY_RE.search(detail)
-        if retry:
-            parts.append(f"重试 {retry.group(1)}")
-        if not parts:
-            # 兜底：去掉已由进度条展示的百分比，保留简要说明（如「登录中」）
-            clean = _PCT_RE.sub("", detail).strip()
-            parts.append(clean[:24])
-        return " ".join(p for p in parts if p)
-
     @staticmethod
     def _percent(detail: str) -> Optional[float]:
         match = _PCT_RE.search(detail)
         return max(0.0, min(100.0, float(match.group(1)))) if match else None
 
-    def _row_text(self, bar: _Bar) -> str:
-        """由 tqdm 生成一条完整进度条（含百分比、速率、ETA），按当前终端宽度自适应。"""
-        bar.ncols = self._width()
-        text = str(bar).replace("\n", " ")
-        # 详情被截断时（窄终端），把重试次数拼回行尾，保证重试提示不丢。
-        retry = _RETRY_RE.search(bar.postfix or "")
-        if retry and "重试" not in text:
-            text += f" 重试 {retry.group(1)}"
-        return text
+    @staticmethod
+    def _nodes(detail: str) -> str:
+        match = _NODES_RE.search(detail)
+        return f"{match.group(1)}/{match.group(2)}" if match else ""
+
+    @staticmethod
+    def _cell_text(row: AccountLine) -> str:
+        """一个账号的紧凑短行：图标 姓名 百分比 节点x/y。不含学号/速率/ETA。"""
+        icon = STATUS_ICON.get(row.status, "[?]")
+        name = row.name or row.username
+        detail = row.detail.strip()
+        pct = Console._percent(detail)
+        nodes = Console._nodes(detail)
+        parts = [icon, name]
+        if pct is not None:
+            parts.append(f"{pct:.0f}%")
+        if nodes:
+            parts.append(f"节点{nodes}")
+        elif not parts[1:]:
+            # 登录中等没有百分比/节点的阶段，给出简要说明
+            clean = _PCT_RE.sub("", detail).strip()
+            if clean:
+                parts.append(clean[:10])
+        return " ".join(parts)
+
+    def _cell(self, row: AccountLine) -> str:
+        text = self._cell_text(row)
+        cell = text[:self._MIN_CELL].ljust(self._MIN_CELL)
+        if not self._tty:
+            return cell
+        color = _STATUS_ANSI.get(row.status, "\033[96m")
+        # 只给非空内容着色，保留右侧空格对齐
+        stripped = cell.rstrip()
+        return color + stripped + _RESET + " " * (len(cell) - len(stripped))
+
+    def _overall_text(self) -> str:
+        """总进度：只显示人数与百分比，速率/ETA 一律不显示。"""
+        total = max(self._overall_total, 1)
+        pct = self._done_count / total * 100.0
+        text = f"总进度 {self._done_count}/{self._overall_total} ({pct:.0f}%)"
+        color = "\033[92m" if self._tty else ""
+        return (color + text + _RESET) if color else text
 
     def _redraw(self, force: bool = False) -> None:
         if not self._tty:
@@ -296,12 +306,19 @@ class Console:
         if not force and now - self._last_render < self._mininterval:
             return
         self._last_render = now
+        # 把活动账号打包成每行 _PER_LINE 个，宽度不足时自动降为 1。
+        per_line = self._PER_LINE if self._width() >= self._MIN_CELL * self._PER_LINE else 1
+        order = list(self._order)
         lines: List[str] = []
         if self._overall is not None:
             self._overall.n = self._done_count
             self._overall.ncols = self._width()
             lines.append(str(self._overall).replace("\n", " "))
-        lines.extend(self._row_text(self._bars[k]) for k in self._order if k in self._bars)
+        else:
+            lines.append(self._overall_text())
+        for i in range(0, len(order), per_line):
+            chunk = order[i:i + per_line]
+            lines.append(" | ".join(self._cell(self._rows[k]) for k in chunk if k in self._rows))
         if not self._cursor_hidden:
             self._write(_HIDE_CURSOR)
             self._cursor_hidden = True
@@ -334,19 +351,7 @@ class Console:
         row = _coerce(data)
         if key not in self._rows:
             self._order.append(key)
-            self._bars[key] = self._new_bar(
-                total=100, unit="%", desc=self._desc(row), colour=self._colour(row)
-            )
         self._rows[key] = row
-        bar = self._bars[key]
-        bar.desc = self._desc(row)
-        bar.postfix = self._postfix(row)
-        bar.colour = self._colour(row)
-        pct = self._percent(row.detail)
-        if pct is not None:
-            target = int(round(pct))
-            if target > bar.n:
-                bar.update(target - int(bar.n))
 
     # ---------- 对外接口（runner 调用） ----------
     def start(self, key: str, data) -> None:
@@ -362,17 +367,15 @@ class Console:
             if self._tty:
                 self._redraw()
             else:
-                # 非 TTY（管道/日志）无法原地刷新：用 \r 覆盖同一物理行，
-                # 采样显示当前进度，绝不往下堆。
-                self._log_line(self._row_text(self._bars[key]))
+                # 非 TTY 保持原有日志格式：每个账号结束时留一行，进度采样覆盖同一物理行。
+                self._log_line(f"[{data.status}] {data.username} {data.name} {data.detail}")
 
     def set_initial_done(self, n: int) -> None:
         """断点续传已完成的账号：开局就计入总进度，否则总数永远到不了 100%。"""
         with self._lock:
-            done = max(0, min(int(n), self._overall_total))
-            self._done_count = done
+            self._done_count = max(0, min(int(n), self._overall_total))
             if self._overall is not None:
-                self._overall.n = done  # 直接置位，不计入本次速率
+                self._overall.n = self._done_count
             self._redraw(force=True)
 
     def finish(self, key: str, data) -> None:
@@ -381,22 +384,13 @@ class Console:
             row = _coerce(data)
             if self._done_count < self._overall_total:
                 self._done_count += 1
+            self._final_counts[row.status] = self._final_counts.get(row.status, 0) + 1
+            self._rows.pop(key, None)
+            if key in self._order:
+                self._order.remove(key)
             if self._tty:
-                self._rows.pop(key, None)
-                if key in self._order:
-                    self._order.remove(key)
-                bar = self._bars.pop(key, None)
-                if bar is not None:
-                    bar.close()
                 self._redraw(force=True)
             else:
-                # 普通日志模式：每个账号结束时留一行精简记录
-                bar = self._bars.pop(key, None)
-                if bar is not None:
-                    bar.close()
-                self._rows.pop(key, None)
-                if key in self._order:
-                    self._order.remove(key)
                 self._write(f"[{row.status}] {row.username} {row.name} {row.detail}\n")
 
     def notice(self, text: str) -> None:
@@ -445,7 +439,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-w", "--workers", "--并行", dest="workers", metavar="N", type=int,
-        default=0, help="并行账号数（默认自动，最多 128；账号内始终单线程）",
+        default=0, help="并行账号数（默认自动，最多 32；账号内始终单线程）",
     )
     parser.add_argument(
         "-l", "--whitelist", "--白名单", dest="whitelist", metavar="学号,学号",

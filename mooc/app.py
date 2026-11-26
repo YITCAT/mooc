@@ -38,7 +38,7 @@ class AccountLine:
 
 
 DEFAULT_ACCOUNTS_FILE = "账号密码.xlsx"
-MAX_AUTO_WORKERS = 128  # 自动并行上限：单机高并发账号数
+MAX_AUTO_WORKERS = 32  # 自动并行上限：单机并发账号数（密集显示，够用且风险可控）
 
 _USERNAME_ALIASES = ("学号", "账号", "用户名", "username", "user", "编号")
 _NAME_ALIASES = ("姓名", "名字", "name")
