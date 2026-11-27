@@ -2,10 +2,10 @@
 """构建独立 exe（无需目标机器安装 Python 或任何依赖）。
 
 用法：
-    build.bat                    # Windows 双击/命令行，推荐
-    .venv\\Scripts\\python.exe build.py
+    uv run build.py              # 推荐（自动使用项目虚拟环境）
+    build.bat                    # Windows 双击/命令行
 
-依赖来自项目虚拟环境 .venv（PyInstaller 也装在其中）。
+依赖来自项目虚拟环境 .venv（由 uv 管理，PyInstaller 也装在其中）。
 产物：dist/mooc.exe —— 单文件，拷贝出去即可运行。
 
 注意：账号表 `账号密码.xlsx` 不会被打包（含隐私数据）。
@@ -31,8 +31,7 @@ def ensure_venv_interpreter() -> None:
     if not VENV_PY.is_file():
         raise SystemExit(
             f"找不到虚拟环境解释器：{VENV_PY}\n"
-            "请先在项目目录执行：python -m venv .venv && "
-            ".venv\\Scripts\\pip install -r requirements.txt pyinstaller"
+            "请先在项目目录执行：uv sync（会按 uv.lock 创建 .venv 并安装依赖）"
         )
     if Path(sys.executable).resolve() != VENV_PY.resolve():
         result = subprocess.run(
@@ -52,7 +51,7 @@ def check_pyinstaller() -> None:
     if probe.returncode != 0:
         raise SystemExit(
             "虚拟环境里没有 PyInstaller。请先执行：\n"
-            f"  {VENV_PY} -m pip install pyinstaller"
+            "  uv sync   # pyinstaller 在 dev 依赖组中，会随 uv sync 安装"
         )
 
 

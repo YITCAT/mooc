@@ -1,25 +1,32 @@
-[build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "mooc"
 version = "3.0.0"
-description = "英华学堂网课助手（精简版：账号内串行、账号间并行）"
+description = "英华学堂网课助手"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [{ name = "Jay" }]
-dependencies = ["requests>=2.31.0", "openpyxl>=3.1.0", "tqdm>=4.66.0"]
-
-[project.optional-dependencies]
-dev = ["pytest>=8.0.0"]
+dependencies = [
+    "requests>=2.31.0",
+    "openpyxl>=3.1.0",
+    "tqdm>=4.66.0",
+]
 
 [project.scripts]
-mooc = "main:main"
+mooc = "mooc.cli:main"
 
-[tool.setuptools]
-py-modules = ["main"]
-packages = ["mooc"]
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pyinstaller>=6.0.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "mooc"
+module-root = ""
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

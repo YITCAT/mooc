@@ -20,15 +20,22 @@
 
 ## 环境要求与安装
 
-- Python 3.9+
-- 依赖：`requests`、`openpyxl`、`tqdm`
+本项目使用 [uv](https://docs.astral.sh/uv/) 管理 Python 版本、虚拟环境和依赖锁定。
+
+- Python 3.10+（项目固定 3.12，见 `.python-version`，uv 会自动下载）
+- 依赖：`requests`、`openpyxl`、`tqdm`（由 `pyproject.toml` + `uv.lock` 锁定）
 
 ```bash
-python -m venv .venv
-# Windows
-.venv\Scripts\pip install -r requirements.txt
-# Linux / macOS
-source .venv/bin/activate && pip install -r requirements.txt
+# 安装 uv（若尚未安装）：https://docs.astral.sh/uv/getting-started/installation/
+# Windows: powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+uv sync          # 按 uv.lock 创建 .venv 并安装全部依赖（含开发依赖）
+```
+
+日常运行用 `uv run`，它会自动使用项目虚拟环境：
+
+```bash
+uv run python main.py -w 30     # 或 uv run mooc -w 30
 ```
 
 ## 构建 exe（无需开发环境的机器也能运行）
@@ -42,10 +49,10 @@ build.bat
 
 ```bash
 # 等同于
-.venv\Scripts\python.exe build.py
+uv run build.py
 ```
 
-- 构建依赖：`.venv` 里需装 `pyinstaller`（一次即可）：`.venv\Scripts\python.exe -m pip install pyinstaller`
+- 构建依赖：`pyinstaller` 已在 dev 依赖组中，`uv sync` 时自动安装；如需手动更新：`uv sync`
 - 产物：`dist\mooc.exe`（约 12 MB），已内含 requests / openpyxl / tqdm
 - 使用：把 `dist\mooc.exe` 和 `账号密码.xlsx` 放到**同一目录**直接运行，例如 `mooc.exe -w 10`
 - 账号表含隐私数据，**不会**被打进 exe，需自行放到 exe 旁边
@@ -137,6 +144,8 @@ Windows 用户也可以直接双击 `scripts/run.bat`。
 ## 开发
 
 ```bash
-pip install -r requirements-dev.txt
-python -m pytest -q
+uv sync          # 首次或依赖变更后同步（含 dev 依赖）
+uv run pytest -q # 运行测试
 ```
+
+依赖声明在 `pyproject.toml`，精确版本锁定在 `uv.lock`。新增/升级依赖后执行 `uv add <包名>` 或 `uv lock`，并提交更新后的 `pyproject.toml` 与 `uv.lock`。
