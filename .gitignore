@@ -1,0 +1,65 @@
+# ============================================================
+# 隐私与本地数据（绝不提交）
+# ============================================================
+# 真实账号配置：包含学号与密码
+config.json
+config.local.json
+config.*.json
+
+# 白名单 / 账号表格 / 导出数据
+whitelist*.txt
+.whitelist*
+*.xlsx
+*.xls
+*.csv
+
+# 日志与会话
+logs/
+*.log
+cookies*.txt
+sessions/
+
+# 断点续传状态（含学号）
+.moocpy-state.json
+.moocpy-state.*.json
+.moocpy-state.*.csv
+
+# 密钥与环境变量
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ============================================================
+# Python
+# ============================================================
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 测试脚本（本地自测用，不入库）
+tests/
+
+# PyInstaller 构建中间产物
+*.spec
+
+# ============================================================
+# 编辑器 / 系统
+# ============================================================
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
