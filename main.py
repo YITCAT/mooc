@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""mooc — 精简版英华学堂刷课工具入口。
+"""YITCAT 刷课助手入口。
 
-常用（短选项为主）：
-    python main.py                     # 读 账号密码.xlsx，全部账号开刷
-    python main.py -w 30               # 30 个账号并行（账号内仍串行）
-    python main.py -l 20260021001      # 优先刷指定学号
-    python main.py -d                  # 只列账号，不登录不刷课
+面向个人、每平台一个账号、串行执行。
+
+    python main.py                       # 交互式启动器（首次会引导配置账号）
+    python main.py account add -p yinghua --username 学号 --password 密码
+    python main.py account list           # 查看已配置账号
+    python main.py run -d                 # 试运行（不登录不写库）
+    python main.py stats                  # 查看运行统计
 """
 from mooc.cli import main
 

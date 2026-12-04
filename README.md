@@ -1,142 +1,106 @@
-# 英华学堂网课助手（精简版 mooc）
+# YITCAT 刷课助手
 
-用 Python 重写的英华学堂刷课工具：**只处理视频节点**，试题/作业/考试一律跳过。
+面向个人自用的刷课工具：每个平台一个账号、串行执行、多平台适配器架构。
+内置英华学堂平台，后续接其他平台只需新增一个适配器模块，核心引擎和终端不用改。
 
-作者：**Jay** · 仅供学习与交流，禁止二次售卖，请勿用于代刷。
+作者：**Jay** · 仅供学习与交流，请勿用于代刷或二次售卖。
 
-## 为什么重写
+## 依赖
 
-旧版把账号来源拆成 4 份、并发叠了 4 层、终端有三条输出链，还带着动画和 Web 面板，太臃肿。精简版只保留一件事：把账号表的视频刷完。
+- Python 3.10+
+- `requests`、`rich`（运行依赖）
+- `pytest`（仅开发测试）
+- `pyinstaller`（仅打包 exe 时用）
 
-| 环节 | 旧版 | 现在 |
-| --- | --- | --- |
-| 账号来源 | config.json + xlsx + 花名册 + 示例，多份数据要同步 | 运行时直接读 `账号密码.xlsx`，不再生成 config.json |
-| 并发 | 批次 / 登录池 / 课程池 / 节点轮询 4 层，约 7N 线程 | 一个账号 = 一个线程，账号内彻底串行，账号之间并行 |
-| 终端 | rich 面板 + 日志监听 + 假 TID 前缀 3 条输出链 | tqdm 总进度条 + ANSI 光标控制：活动账号按每行 2-3 人密集排布（状态图标+姓名+当前节点真实百分比+节点 x/y），按状态着色，每秒真原地刷新（不堆叠），完成即消失；非 TTY 自动降级为普通日志 |
-| 启动动画 | pyfiglet + rich Live 淡入 | 自绘 ANSI：YITCAT 大字逐字母弹出 + 抖动，青蓝渐变，约 2 秒 |
-| 附加功能 | 动画、Web 面板、报告导入、自动剔除账号 | 只保留启动动画，其余全部删除 |
+## 安装
 
-保留的能力：白名单优先、跳过已完成节点、24h 断点续传、登录失败账号落盘。
+用 uv（推荐）：
 
-## 环境要求与安装
+```bash
+uv sync
+uv run mooc --help
+```
 
-- Python 3.9+
-- 依赖：`requests`、`openpyxl`、`tqdm`
+或传统方式：
 
 ```bash
 python -m venv .venv
-# Windows
-.venv\Scripts\pip install -r requirements.txt
-# Linux / macOS
-source .venv/bin/activate && pip install -r requirements.txt
+.venv\Scripts\pip install -r requirements-dev.txt   # Windows
+# source .venv/bin/activate && pip install -r requirements-dev.txt   # Linux/macOS
 ```
 
-## 构建 exe（无需开发环境的机器也能运行）
+## 使用
 
-项目自带构建脚本，使用**项目虚拟环境 .venv** 里的 Python 和依赖打包，产物是单文件 exe，目标机器不需要装 Python 或任何库。
+### 双击 exe（给不会用终端的用户）
+
+把 `dist\mooc.exe` 拷到任意位置，**双击即可**：会自动弹出一个终端窗口。
+
+- 首次双击：进入账号配置向导，按提示输入学号、姓名、密码（密码不回显），保存后**自动开始刷课**。
+- 以后双击：检测到已配置账号后直接开始刷课（无确认步骤）。
+- 刷课结束或按 `Ctrl+C` 中断后，窗口会停在「按回车键退出」，不会一闪而过。
+
+### 命令行（进阶）
+
+首次先配置账号（每平台一个）：
+
+```bash
+uv run mooc account add -p yinghua --username 学号 --password 密码 --name 姓名
+uv run mooc account list                  # 查看已配置账号
+uv run mooc account remove -p yinghua     # 移除某平台账号
+```
+
+运行刷课：
+
+```bash
+uv run mooc run                           # 运行默认平台（yinghua）
+uv run mooc run -p yinghua                # 指定平台
+uv run mooc run -d                        # 试运行：不登录、不刷课、不写数据
+uv run mooc run --no-resume               # 忽略断点，全部重刷
+uv run mooc run -u 站点 -s 学校ID -i 10 -t 10   # 覆盖站点/学校/心跳参数
+```
+
+查看统计：
+
+```bash
+uv run mooc stats                         # 最近一轮的状态统计与结果明细
+uv run mooc stats -p yinghua              # 只看某平台
+```
+
+直接 `python main.py ...` 也可以，子命令与参数完全一致。
+
+> 命令行必须写子命令（`run` / `account` / `stats`）。单独 `mooc -d` 或 `mooc -p yinghua` 这类省略 `run` 的写法不受支持；不带任何参数时进入双击启动器向导。
+
+> 安全提示：`account add --password` 会把密码留在 shell 历史/进程列表里；省略 `--password` 可改用交互式输入（不回显）。
+
+## 数据文件
+
+所有数据统一存一个文件 `.mooc-data.json`（在 exe 同目录），包含：
+
+- `accounts`：每个平台的账号（学号、密码、姓名、站点参数）
+- `progress`：节点级断点记录（TTL 内已完成的节点自动跳过）
+- `runs` / `results`：运行历史与每轮结果明细
+
+该文件含明文密码，**不要提交到 git、不要分享**。删掉它即可清空全部数据。
+文件新建时权限为 `0600`（仅当前用户可读）；损坏时会自动备份为 `.mooc-data.json.corrupt-<时间戳>` 再重置，不会静默清空。
+
+英华学堂登录若触发图形验证码，会把验证码图片 POST 到第三方打码平台 `https://api.opop.vip/captcha/recognize` 识别（超时 20 秒）；介意的话请知悉这一外部数据传输。
+
+## 打包 exe
 
 ```bat
-:: Windows：双击 build.bat，或命令行执行
 build.bat
 ```
 
-```bash
-# 等同于
-.venv\Scripts\python.exe build.py
-```
+或 `.venv\Scripts\python.exe build.py`。产物 `dist\mooc.exe` 是单文件，
+拷贝到任意机器即可运行（需先 `account add` 配置账号）。打包不会包含数据文件。
 
-- 构建依赖：`.venv` 里需装 `pyinstaller`（一次即可）：`.venv\Scripts\python.exe -m pip install pyinstaller`
-- 产物：`dist\mooc.exe`（约 12 MB），已内含 requests / openpyxl / tqdm
-- 使用：把 `dist\mooc.exe` 和 `账号密码.xlsx` 放到**同一目录**直接运行，例如 `mooc.exe -w 10`
-- 账号表含隐私数据，**不会**被打进 exe，需自行放到 exe 旁边
-- 脚本会自动检查虚拟环境、拒绝用系统 Python 构建；中间产物在 `build\`，均在 git 忽略列表中
+## 扩展新平台
 
-## 账号表
+1. 在 `mooc/platforms/` 新建模块，实现 `PlatformAdapter` 协议：
+   `login / get_courses / get_nodes / get_progress / resume_point / study_node / close`，
+   统一返回 `models.py` 里的 `Course / Node / Progress` 等类型；
+   失败时抛 `errors.py` 里的统一异常。
+2. 在 `mooc/platforms/__init__.py` 的注册区 import 并 `platforms.register(...)`。
+3. 用 `mooc account add -p 新平台 ...` 配好账号，`mooc run -p 新平台` 即可。
 
-默认读取仓库根目录的 `账号密码.xlsx`（隐私文件，不会进 git）。表头需要包含：
-
-| 序号 | 学号 | 姓名 | 登录密码 |
-| --- | --- | --- | --- |
-| 1 | 20260021001 | 王梓涵 | a111220 |
-
-- 列名支持常见别名（学号/账号/用户名、姓名、登录密码/密码）。
-- 也支持 CSV（自动尝试 UTF-8 / GBK 编码）。
-- 密码就是表中的「登录密码」列，程序不会自行拼接。
-
-## 用法
-
-命令行以**短选项为主**，长选项与中文别名都兼容（例如 `-w` = `--workers` = `--并行`）。
-
-```bash
-# 全部账号开刷（默认自动并行，最多 32 个账号）
-python main.py
-
-# 指定并行账号数（账号内始终单线程）
-python main.py -w 30
-
-# 优先刷指定学号（逗号或中文逗号分隔）
-python main.py -l 20260021001,20260021002
-
-# 只列账号，不登录不刷课
-python main.py -d
-
-# 换账号表 + 自定义节奏（短选项组合）
-python main.py -f 名单.csv -w 10 -i 8 -t 10
-```
-
-Windows 用户也可以直接双击 `scripts/run.bat`。
-
-### 参数
-
-| 短选项 | 长选项 / 中文别名 | 说明 |
-| --- | --- | --- |
-| `-f` | `--file` / `--账号表` | 账号表路径，默认 `账号密码.xlsx` |
-| `-w` | `--workers` / `--并行` | 并行账号数，默认自动（最多 32） |
-| `-l` | `--whitelist` / `--白名单` | 优先刷课的学号，逗号分隔 |
-| `-u` | `--url` / `--base-url` / `--站点` | 站点地址，默认 `https://yit.xinghanjjkj.com` |
-| `-s` | `--school` / `--school-id` / `--学校` | 学校 ID，默认 0 |
-| `-i` | `--interval` / `--间隔` | 心跳间隔秒数，默认 10（与步长保持 1:1 最安全） |
-| `-t` | `--step` / `--步长` | 每次心跳的 studyTime 增量，默认 10（与间隔 1:1） |
-| `-r` | `--restarts` / `--max-restarts` / `--重试` | 单节点失败重试次数，默认 3 |
-| `-S` | `--state` / `--状态` | 断点续传文件，默认 `.moocpy-state.json` |
-| `-n` | `--no-resume` / `--重刷` | 忽略断点续传记录，全部重刷 |
-| `-d` | `--dry-run` / `--试运行` | 只列账号，不登录不刷课 |
-| `-V` | `--version` | 显示版本号并退出 |
-
-`python main.py -h` 可查看完整帮助。
-
-## 终端显示与结果文件
-
-- 启动时播放 **YITCAT** 启动动画：pyfiglet standard 大字逐字母弹出 + 轻微抖动，青蓝真彩渐变，约 2 秒；全程不可跳过，播完保留画面，进度显示在下方。非 TTY（重定向/管道）退化为静态大字，不写 ANSI 序列。
-- 终端只显示**当前正在并行运行**的账号（不超过 `-w` 的数量）：活动账号按**每行 2-3 人**密集排布，每人显示「状态图标 + 姓名 + 当前节点真实百分比 + 节点 x/y」，按状态着色，每秒原地刷新一次，账号一结束就从屏幕上消失，**不会**再打印已完成/失败的学生，也不会出现列表之外的学生。顶部保留一条 tqdm 总进度条（完成人数 / 总人数 + 百分比，**不显示速率/ETA**）。百分比是服务端当前节点的真值，换节点归零属正常。非 TTY（重定向/管道）自动降级为不带 ANSI 的普通日志行。
-- 每个账号的明细（状态、节点数、说明）写入 `<state文件>.result.csv`（UTF-8 BOM，Excel 可直接打开），屏幕只在结束时输出一行总数汇总。
-- 登录失败（账号密码错误）的账号另外保存到 `<state文件>.invalid.json`，便于单独核对。
-
-## 断点续传与失败记录
-
-- `.moocpy-state.json` 记录已完成的账号（键为 `站点|学号`），24 小时内不再重复刷；已完成的视频节点会自动跳过，未完成的从服务端进度继续。
-- `Ctrl+C` 可靠退出：Ctrl+C 只置停止标志（不再抛异常打断线程池），正在刷的账号在当前心跳检查点退出，进度即时落盘；已中断的账号**不会**被误记为完成，下次运行从断点继续。连按两次 `Ctrl+C` 立即强制退出。
-
-## 高并发效率
-
-单机跑大批账号时，吞吐瓶颈在「账号数 × 每账号请求数」，不在 CPU/GPU。自动并行上限为 32（`-w` 可手动覆盖），账号之间并行、账号内串行。
-
-心跳间隔与步长默认 10/10（1:1），**每次心跳都直接读取服务端真实进度**——显示多少就是服务端多少，不用本地估算，避免进度条虚高、重跑时又掉回真值。`-i/-t` 保持 1:1 是最稳的节奏，不要为了「更快」单独改小 `-i`。
-
-## 隐私
-
-以下文件含真实学号/密码，均被 `.gitignore` 排除，不会进入仓库：
-
-- `账号密码.xlsx`、`*.xlsx`、`*.csv`
-- `config.json`
-- `.moocpy-state.json` 及其 `.invalid.json`、`.result.csv`
-- `logs/`、`*.log`
-
-提交前请确认 `git status` 中没有上述文件。
-
-## 开发
-
-```bash
-pip install -r requirements-dev.txt
-python -m pytest -q
-```
+引擎、终端、存储都不用改。

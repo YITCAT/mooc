@@ -4,22 +4,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mooc"
-version = "3.0.0"
-description = "英华学堂网课助手（精简版：账号内串行、账号间并行）"
+version = "4.0.0"
+description = "YITCAT 刷课助手 — 面向个人 · 多平台适配 · 串行执行"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [{ name = "Jay" }]
-dependencies = ["requests>=2.31.0", "openpyxl>=3.1.0", "tqdm>=4.66.0"]
+dependencies = ["requests>=2.31.0", "rich>=13.0.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0"]
 
 [project.scripts]
-mooc = "main:main"
+mooc = "mooc.cli:main"
 
 [tool.setuptools]
 py-modules = ["main"]
-packages = ["mooc"]
+packages = ["mooc", "mooc.platforms"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

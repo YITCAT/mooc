@@ -1,571 +1,380 @@
-"""命令行入口 + 终端显示（tqdm 总进度条 + 密集短行 + ANSI 原地刷新）。
+"""命令行入口：run / account / stats 三个子命令。
 
-- 顶部一条 tqdm 总进度条（已完成账号数 / 总数，只显示人数和百分比）。
-- 下面把正在并行的账号打包成「每行 2-3 人」的紧凑短行，
-  每人显示：状态图标 + 姓名 + 当前节点真实百分比 + 节点 x/y，完成即消失。
-- 绘制由本模块用 ANSI 光标上移 + 清行统一完成，在 VS Code 等集成终端里
-  也能保证「原位置刷新」。
-- 输出被重定向（非 TTY）时自动降级为普通日志，不写任何控制字符。
+面向个人、每平台一个账号、串行执行。新增平台只需在 platforms 里注册，
+这里自动列出，无需改代码。
 """
 
 from __future__ import annotations
 
 import argparse
-import io
-import os
-import re
-import shutil
+import getpass
 import sys
 import threading
-import time
-import unicodedata
-from typing import Dict, List, Optional, Union
+from argparse import Namespace
+from typing import List, Optional
 
-from tqdm import tqdm as _Tqdm
+from rich.console import Console as RichConsole
 
-from . import __version__
-from .app import (
-    DEFAULT_ACCOUNTS_FILE,
-    DEFAULT_STATE_FILE,
-    AccountLine,
-    ResumeState,
-    Runner,
-    read_accounts,
+from . import __version__, platforms
+from .config import (
+    DATA_FILE, DISPLAY_NAME, DEFAULT_BASE_URL, DEFAULT_SCHOOL_ID, DEFAULT_INTERVAL, DEFAULT_STEP,
+    DEFAULT_MAX_RESTARTS, DEFAULT_TIMEOUT, LOGIN_TIMEOUT, LOGIN_RETRIES, LOGIN_BACKOFF,
+    setup_logging,
 )
-from .core import StudyOptions
-
-
-# 状态 → tqdm 颜色（tqdm.Bar.COLOURS 支持的名字）
-# 状态 → ANSI 颜色（直接写终端，不依赖 tqdm 的 8 色调色板）
-_STATUS_ANSI = {
-    "等待": "\033[37m",     # 白
-    "刷课中": "\033[96m",   # 青
-    "完成": "\033[92m",     # 绿
-    "跳过": "\033[93m",     # 黄
-    "失败": "\033[91m",     # 红
-    "密码错": "\033[91m",   # 红
-    "已中断": "\033[93m",   # 黄
-}
-STATUS_ICON = {
-    "等待": "[.]",
-    "刷课中": "[>]",
-    "完成": "[v]",
-    "跳过": "[-]",
-    "失败": "[x]",
-    "密码错": "[!]",
-}
-# tqdm 总进度条用 "-=" 得到彩色虚线，且全是 GBK 可编码的 ASCII 字符。
-_BAR_CHARSET = "-="
-_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
-_NODES_RE = re.compile(r"(?:节点\s*)?(\d+)\s*/\s*(\d+)\s*(?:节点)?")
-_RETRY_RE = re.compile(r"重试\s*(\d+)\s*次")
-_NODE_NAME_RE = re.compile(r"\[([^\]]+)\]")
-_ANSI_RE = re.compile(r"\033\[[0-9;?]*[ -/]*[@-~]")
-
-# ANSI 光标控制（严格原地刷新）
-_EL = "\033[K"
-_UP = "\033[{}A"
-_HIDE_CURSOR = "\033[?25l"
-_SHOW_CURSOR = "\033[?25h"
-_BOLD = "\033[1m"
-_WHITE = "\033[97m"
-_RESET = "\033[0m"
-
-# YITCAT 大字（pyfiglet standard 字体，逐行喷出、逐字母弹出）
-_YITCAT_ART = [
-    r"__   _____ _____ ____    _  _____",
-    r"\ \ / /_ _|_   _/ ___|  / \|_   _|",
-    r" \ V / | |  | || |     / _ \ | |",
-    r"  | |  | |  | || |___ / ___ \| |",
-    r"  |_| |___| |_| \____/_/   \_\__|",
-]
-
-
-def _display_width(text: str) -> int:
-    """显示宽度：中文/全角字符占 2 列，其余占 1 列（忽略 ANSI 转义）。"""
-    return sum(
-        2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-        for ch in _ANSI_RE.sub("", text)
-    )
-
-
-def _truncate_width(text: str, limit: int) -> str:
-    """按显示宽度截断文本：ANSI 转义序列宽度算 0 且原样保留，不切断颜色。"""
-    out = ""
-    used = 0
-    i = 0
-    while i < len(text):
-        match = _ANSI_RE.match(text, i)
-        if match:
-            out += match.group(0)
-            i = match.end()
-            continue
-        ch = text[i]
-        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-        if used + w > limit:
-            break
-        out += ch
-        used += w
-        i += 1
-    return out
-
-
-def _rgb(color: str) -> str:
-    return f"\033[38;2;{color[0]};{color[1]};{color[2]}m"
-
-
-def _rainbow(t: float) -> tuple[int, int, int]:
-    """HSV 彩虹：t∈[0,1] 映射到 RGB。"""
-    h = (t * 6.0) % 6.0
-    i = int(h)
-    f = h - i
-    table = ((255, int(255 * f), 0), (int(255 * (1 - f)), 255, 0),
-             (0, 255, int(255 * f)), (0, int(255 * (1 - f)), 255),
-             (int(255 * f), 0, 255), (255, 0, int(255 * (1 - f))))
-    return table[i % 6]
-
-
-def _cyan_blue(t: float) -> tuple[int, int, int]:
-    """启动动画的青蓝渐变：从亮青到深蓝。"""
-    return (int(40 * t), int(255 - 165 * t), 255)
-
-
-def play_startup_animation(stream=None, version: str = __version__, duration: float = 2.0) -> None:
-    """播放 YITCAT 启动动画：ASCII 大字逐行喷出、逐字母弹出 + 轻微抖动，青蓝渐变。
-
-    全程不可跳过；播完保留画面，后续进度自然显示在下方。非 TTY（重定向/管道）
-    退化为静态大字，避免把 ANSI 控制序列写进日志文件。
-    """
-    stream = stream or sys.stdout
-
-    def w(text: str) -> None:
-        stream.write(text)
-        stream.flush()
-
-    rows = _YITCAT_ART
-    if not getattr(stream, "isatty", lambda: False)():
-        for line in rows:
-            w(line + "\n")
-        w(f"  YITCAT  v{version}  Author: Jay\n\n")
-        return
-
-    w(_HIDE_CURSOR)
-    total_chars = sum(1 for row in rows for ch in row if ch != " ")
-    # 每个字符 2 帧（弹出 + 落定）；末尾留 0.05s 收尾，总时长贴合 duration
-    frames = max(total_chars * 2, 1)
-    step = max(0.002, (max(duration, 0.2) - 0.05) / frames)
-    revealed = ["" for _ in rows]
-    drawn = False
-
-    def draw(highlight: tuple[int, int] | None = None, shift: int = 0) -> None:
-        nonlocal drawn
-        out = _UP.format(len(rows)) if drawn else ""
-        for ri, line in enumerate(revealed):
-            color = _rgb(_cyan_blue(ri / max(len(rows) - 1, 1)))
-            body = line
-            if highlight and highlight[0] == ri and line:
-                pos = min(highlight[1], len(line) - 1)
-                body = (line[:pos] + _BOLD + _WHITE + line[pos] + _RESET
-                        + color + line[pos + 1:])
-            out += _EL + (" " * shift) + color + body + _RESET + "\n"
-        w(out)
-        drawn = True
-
-    for row_index, row in enumerate(rows):
-        for ch in row:
-            revealed[row_index] += ch
-            if ch == " ":
-                continue
-            pos = len(revealed[row_index]) - 1
-            # 弹出：最新字母加粗高亮，整行轻微右移 1 列（抖动）
-            draw((row_index, pos), shift=1)
-            time.sleep(step)
-            draw((row_index, pos), shift=0)
-            time.sleep(step)
-
-    draw()  # 落定：取消全部高亮
-    w(_EL)
-    w(_rgb(_cyan_blue(0.0)) + f"  YITCAT  v{version}" + _RESET + "\n")
-    w(_rgb(_cyan_blue(0.5)) + "  Author: Jay" + _RESET + "\n\n")
-    w(_SHOW_CURSOR)
-    # 动画画面保留在屏幕上，不清除、不回卷，进度直接显示在下方。
-
-
-def _coerce(data: Union[str, AccountLine, Dict[str, str]]) -> AccountLine:
-    if isinstance(data, AccountLine):
-        return data
-    if isinstance(data, dict):
-        return AccountLine(
-            username=str(data.get("username", "")),
-            name=str(data.get("name", "")),
-            status=str(data.get("status", "")),
-            detail=str(data.get("detail", "")),
-        )
-    # 兼容旧的定宽字符串 "学号    姓名    状态  详情"
-    parts = str(data).split(None, 3)
-    parts += [""] * (4 - len(parts))
-    return AccountLine(parts[0], parts[1], parts[2], parts[3])
-
-
-class _Bar(_Tqdm):
-    """tqdm 子类：负责计数、速率、ETA 与格式化，但不自己写终端。
-
-    真正的绘制交给 Console._redraw，用 ANSI 光标上移 + 清行统一完成，
-    避免 tqdm 自带的 moveto 在部分集成终端里错位。
-    """
-
-    def __init__(self, **kwargs):
-        kwargs.setdefault("file", io.StringIO())  # 丢弃 tqdm 自己的输出
-        kwargs.setdefault("leave", False)
-        super().__init__(**kwargs)
-
-    def display(self, msg=None, pos=None):  # noqa: D102 - 故意不写终端
-        return True
-
-
-class Console:
-    """tqdm 总进度条 + 密集短行 + ANSI 严格原地刷新。
-
-    - 顶部一条总进度条（已完成账号数 / 总数）。
-    - 下面把正在并行的账号打包成「每行 2-3 人」的紧凑短行，
-      每人显示：状态图标 + 姓名 + 百分比 + 节点 x/y，完成即移出。
-    - 刷新速率、真实进度、速率/ETA 全部来自服务端真值，不本地估算。
-    - 非 TTY 自动降级为普通日志：不输出任何 ANSI 控制字符。
-    """
-
-    # 一行放几个账号（终端宽度不足时自动降为 1）
-    _PER_LINE = 3
-    _MIN_CELL = 28
-
-    def __init__(self, stream=None, total: int = 0, mininterval: float = 1.0) -> None:
-        self._stream = stream or sys.stdout
-        self._tty = getattr(self._stream, "isatty", lambda: False)()
-        self._lock = threading.RLock()
-        self._order: List[str] = []
-        self._rows: Dict[str, AccountLine] = {}
-        self._printed = 0  # 当前屏幕上活动区占用的行数
-        self._cursor_hidden = False
-        self._mininterval = max(0.0, float(mininterval))
-        self._last_render = 0.0
-        self._overall_total = max(0, int(total))
-        self._overall: Optional[_Bar] = None
-        self._done_count = 0
-        self._final_counts: Dict[str, int] = {}
-        if self._overall_total:
-            # 总进度条：自定义格式，只显示人数和百分比，去掉速率与 ETA。
-            self._overall = _Bar(
-                total=self._overall_total, unit="人", desc="总进度", colour="green",
-                ascii=_BAR_CHARSET, mininterval=self._mininterval,
-                ncols=self._width(), miniters=1,
-                bar_format="{desc}: {n_fmt}/{total_fmt} |{bar}| {percentage:3.0f}%",
-            )
-
-    # ---------- 基础输出 ----------
-    def _write(self, text: str) -> None:
-        self._stream.write(text)
-        self._stream.flush()
-
-    def _log_line(self, text: str) -> None:
-        """非 TTY 下覆盖当前物理行（用空格擦除，绝不用 ANSI 控制字符）。"""
-        self._write("\r" + " " * self._width() + "\r" + text.replace("\n", " "))
-
-    @staticmethod
-    def _width() -> int:
-        try:
-            return shutil.get_terminal_size((100, 24)).columns
-        except Exception:
-            return 100
-
-    @staticmethod
-    def _percent(detail: str) -> Optional[float]:
-        match = _PCT_RE.search(detail)
-        return max(0.0, min(100.0, float(match.group(1)))) if match else None
-
-    @staticmethod
-    def _nodes(detail: str) -> str:
-        match = _NODES_RE.search(detail)
-        return f"{match.group(1)}/{match.group(2)}" if match else ""
-
-    @staticmethod
-    def _cell_text(row: AccountLine) -> str:
-        """一个账号的紧凑短行：图标 姓名 百分比 节点x/y。不含学号/速率/ETA。"""
-        icon = STATUS_ICON.get(row.status, "[?]")
-        name = row.name or row.username
-        detail = row.detail.strip()
-        pct = Console._percent(detail)
-        nodes = Console._nodes(detail)
-        parts = [icon, name]
-        if pct is not None:
-            parts.append(f"{pct:.0f}%")
-        if nodes:
-            parts.append(f"节点{nodes}")
-        elif not parts[1:]:
-            # 登录中等没有百分比/节点的阶段，给出简要说明
-            clean = _PCT_RE.sub("", detail).strip()
-            if clean:
-                parts.append(clean[:10])
-        return " ".join(parts)
-
-    def _cell(self, row: AccountLine) -> str:
-        text = self._cell_text(row)
-        # 按「显示列」而非字符数填充：中文是宽字符，一个顶两列，
-        # 否则 3 个 cell 会超出终端宽度导致自动换行、光标上移错位、行数越来越多。
-        cell = _truncate_width(text, self._MIN_CELL)
-        pad = self._MIN_CELL - _display_width(cell)
-        if pad > 0:
-            cell = cell + " " * pad
-        if not self._tty:
-            return cell
-        color = _STATUS_ANSI.get(row.status, "\033[96m")
-        # 只给非空内容着色，保留右侧空格对齐
-        stripped = cell.rstrip()
-        return color + stripped + _RESET + " " * (len(cell) - len(stripped))
-
-    def _overall_text(self) -> str:
-        """总进度：只显示人数与百分比，速率/ETA 一律不显示。"""
-        total = max(self._overall_total, 1)
-        pct = self._done_count / total * 100.0
-        text = f"总进度 {self._done_count}/{self._overall_total} ({pct:.0f}%)"
-        color = "\033[92m" if self._tty else ""
-        return (color + text + _RESET) if color else text
-
-    def _redraw(self, force: bool = False) -> None:
-        if not self._tty:
-            return
-        now = time.monotonic()
-        if not force and now - self._last_render < self._mininterval:
-            return
-        self._last_render = now
-        # 把活动账号打包成每行 _PER_LINE 个，宽度不足时自动降为 1。
-        # 每行 3 人需要 3*28 + 2 个 " | " = 90 显示列，低于此宽度自动降为 1 人/行。
-        per_line = self._PER_LINE if self._width() >= self._MIN_CELL * self._PER_LINE + 6 else 1
-        order = list(self._order)
-        lines: List[str] = []
-        if self._overall is not None:
-            self._overall.n = self._done_count
-            # tqdm 用 len() 算宽度，中文「总进度」多占 3 列 → 按多出的显示宽度收紧 ncols
-            extra = _display_width(self._overall.desc) - len(self._overall.desc)
-            self._overall.ncols = max(20, self._width() - extra)
-            lines.append(_truncate_width(str(self._overall).replace("\n", " "), self._width()))
-        else:
-            lines.append(self._overall_text())
-        for i in range(0, len(order), per_line):
-            chunk = order[i:i + per_line]
-            lines.append(" | ".join(self._cell(self._rows[k]) for k in chunk if k in self._rows))
-        if not self._cursor_hidden:
-            self._write(_HIDE_CURSOR)
-            self._cursor_hidden = True
-        out = ""
-        if self._printed:
-            out += _UP.format(self._printed)  # 光标上移回活动区首行
-        for line in lines:
-            out += _EL + line + "\n"
-        stale = self._printed - len(lines)
-        if stale > 0:
-            # 清掉本次比上次少的行，再把光标移回最后一条活动行之后，
-            # 保证下次 _UP 仍从活动区首行算起（不累积偏移）。
-            out += "".join(_EL + "\n" for _ in range(stale))
-            out += _UP.format(stale)
-        self._write(out)
-        self._printed = len(lines)
-
-    def _clear(self) -> None:
-        """退出活动区：清掉已绘制的行，恢复光标显示。"""
-        if not self._tty:
-            return
-        if self._printed:
-            self._write(_UP.format(self._printed) + "".join(_EL + "\n" for _ in range(self._printed)))
-            self._printed = 0
-        if self._cursor_hidden:
-            self._write(_SHOW_CURSOR)
-            self._cursor_hidden = False
-
-    def _put(self, key: str, data) -> None:
-        row = _coerce(data)
-        if key not in self._rows:
-            self._order.append(key)
-        self._rows[key] = row
-
-    # ---------- 对外接口（runner 调用） ----------
-    def start(self, key: str, data) -> None:
-        with self._lock:
-            self._put(key, data)
-            self._redraw(force=True)
-
-    def update(self, key: str, data) -> None:
-        with self._lock:
-            if key not in self._rows:
-                return  # 不在活动区里的账号不显示
-            self._put(key, data)
-            if self._tty:
-                self._redraw()
-            else:
-                # 非 TTY 保持原有日志格式：每个账号结束时留一行，进度采样覆盖同一物理行。
-                self._log_line(f"[{data.status}] {data.username} {data.name} {data.detail}")
-
-    def set_initial_done(self, n: int) -> None:
-        """断点续传已完成的账号：开局就计入总进度，否则总数永远到不了 100%。"""
-        with self._lock:
-            self._done_count = max(0, min(int(n), self._overall_total))
-            if self._overall is not None:
-                self._overall.n = self._done_count
-            self._redraw(force=True)
-
-    def finish(self, key: str, data) -> None:
-        """账号结束：移出活动区；明细交给结果文件，屏幕不留痕。"""
-        with self._lock:
-            row = _coerce(data)
-            if self._done_count < self._overall_total:
-                self._done_count += 1
-            self._final_counts[row.status] = self._final_counts.get(row.status, 0) + 1
-            self._rows.pop(key, None)
-            if key in self._order:
-                self._order.remove(key)
-            if self._tty:
-                self._redraw(force=True)
-            else:
-                self._write(f"[{row.status}] {row.username} {row.name} {row.detail}\n")
-
-    def notice(self, text: str) -> None:
-        """临时脱离活动区打印一行提示，随后重绘活动区。"""
-        with self._lock:
-            self._clear()
-            self._write(text + "\n")
-            if self._tty:
-                self._redraw(force=True)
-
-    def summary(self, text: str) -> None:
-        with self._lock:
-            self._clear()
-            if self._tty:
-                self._write("\033[96m" + text + _RESET + "\n")
-            else:
-                self._log_line(text + "\n")
+from .console import Console, banner, print_stats
+from .engine import Engine
+from .errors import ErrorCode, MoocError
+from .models import Account
+from .store import Store
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="main.py",
-        description="mooc — 精简版英华学堂刷课（账号内串行，账号间并行）",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            "常用示例（短选项为主）:\n"
-            "  -w 30                       30 个账号并行\n"
-            "  -l 20260021001,20260021002  优先刷指定学号\n"
-            "  -d                          只列账号，不登录不刷课\n"
-            "  -f 名单.csv -w 10           换账号表并指定并行数\n"
-            "\n"
-            "所有长选项与旧写法均可用，例如 --workers 等价于 -w，\n"
-            "也可以用中文别名：--账号表 / --并行 / --白名单 / --试运行。\n"
-        ),
+        prog="mooc",
+        description="YITCAT 刷课助手 — 面向个人 · 多平台适配 · 串行执行",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"mooc {__version__}")
+    sub = parser.add_subparsers(dest="command")
 
-    # 短选项为主：短参数写在前面，长参数与中文别名作为兼容。
-    parser.add_argument(
-        "-V", "--version", action="version", version=f"mooc {__version__}",
-        help="显示版本号并退出",
-    )
-    parser.add_argument(
-        "-f", "--file", "--账号表", dest="file", metavar="路径",
-        default=DEFAULT_ACCOUNTS_FILE,
-        help=f"账号表路径（默认 %(default)s）",
-    )
-    parser.add_argument(
-        "-w", "--workers", "--并行", dest="workers", metavar="N", type=int,
-        default=0, help="并行账号数（默认自动，最多 32；账号内始终单线程）",
-    )
-    parser.add_argument(
-        "-l", "--whitelist", "--白名单", dest="whitelist", metavar="学号,学号",
-        default="", help="优先刷课的学号，逗号或中文逗号分隔",
-    )
-    parser.add_argument(
-        "-u", "--url", "--base-url", "--站点", dest="base_url", metavar="地址",
-        default="https://yit.xinghanjjkj.com", help="站点地址",
-    )
-    parser.add_argument(
-        "-s", "--school", "--school-id", "--学校", dest="school_id", metavar="ID",
-        type=int, default=0, help="学校 ID（默认 %(default)s）",
-    )
-    parser.add_argument(
-        "-i", "--interval", "--间隔", dest="interval", metavar="秒",
-        type=float, default=10.0, help="心跳间隔秒数（默认 %(default)s，与步长保持 1:1 最安全）",
-    )
-    parser.add_argument(
-        "-t", "--step", "--步长", dest="step", metavar="N",
-        type=int, default=10, help="每次心跳的 studyTime 增量（默认 %(default)s，与间隔 1:1）",
-    )
-    parser.add_argument(
-        "-r", "--restarts", "--max-restarts", "--重试", dest="max_restarts",
-        metavar="N", type=int, default=3,
-        help="单节点失败重试次数（默认 %(default)s）",
-    )
-    parser.add_argument(
-        "-S", "--state", "--状态", dest="state", metavar="路径",
-        default=DEFAULT_STATE_FILE, help="断点续传文件（默认 %(default)s）",
-    )
-    parser.add_argument(
-        "-n", "--no-resume", "--重刷", dest="no_resume", action="store_true",
-        help="忽略断点续传记录，全部重刷",
-    )
-    parser.add_argument(
-        "-d", "--dry-run", "--试运行", dest="dry_run", action="store_true",
-        help="只列账号，不登录不刷课",
-    )
+    # ---- run ----
+    run = sub.add_parser("run", aliases=["刷课"], help="运行刷课（默认命令）")
+    run.add_argument("-p", "--platform", default="yinghua",
+                     help=f"平台标识（已注册: {', '.join(platforms.available())}）")
+    run.add_argument("-d", "--dry-run", action="store_true", help="试运行，不登录不刷课")
+    run.add_argument("-u", "--url", "--base-url", dest="base_url", default=None)
+    run.add_argument("-s", "--school", "--school-id", dest="school_id", type=int, default=None)
+    run.add_argument("-i", "--interval", type=float, default=None)
+    run.add_argument("-t", "--step", type=int, default=None)
+    run.add_argument("-r", "--restarts", "--max-restarts", dest="max_restarts", type=int, default=None)
+    run.add_argument("--timeout", type=float, default=None)
+    run.add_argument("--no-resume", action="store_true", help="忽略断点进度，全部重刷")
+    run.add_argument("-S", "--state", default=DATA_FILE, help=f"数据文件（默认 {DATA_FILE}）")
+
+    # ---- account ----
+    acc = sub.add_parser("account", aliases=["账号"], help="管理每个平台的账号")
+    acc.add_argument("action", choices=["add", "list", "remove"], nargs="?", default="list")
+    acc.add_argument("-p", "--platform", help="平台标识")
+    acc.add_argument("--username", help="学号/用户名")
+    acc.add_argument("--password", help="密码（省略则交互式输入，不回显）")
+    acc.add_argument("--name", default="", help="姓名（可选）")
+    acc.add_argument("--base-url", "--url", dest="base_url", default=None, help="站点地址")
+    acc.add_argument("--school-id", "-s", dest="school_id", type=int, default=None, help="学校 ID")
+    acc.add_argument("-S", "--state", default=DATA_FILE)
+
+    # ---- stats ----
+    stat = sub.add_parser("stats", aliases=["统计"], help="查看运行统计")
+    stat.add_argument("-p", "--platform", help="平台标识（默认全部）")
+    stat.add_argument("-S", "--state", default=DATA_FILE)
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    # 启动动画：读账号表之前播放，保留画面，进度显示在下方
-    try:
-        play_startup_animation()
-    except KeyboardInterrupt:
-        print()
-        return 130
-    try:
-        accounts = read_accounts(args.file)
-    except (FileNotFoundError, ValueError) as exc:
-        print(f"读取账号失败: {exc}", file=sys.stderr)
+def _options_from_args(args) -> dict:
+    """命令行覆盖 > 存储里的账号配置 > 默认值。"""
+    return {
+        "base_url": getattr(args, "base_url", None),
+        "school_id": getattr(args, "school_id", None),
+        "interval": getattr(args, "interval", None),
+        "step": getattr(args, "step", None),
+        "max_restarts": getattr(args, "max_restarts", None),
+        "timeout": getattr(args, "timeout", None),
+        "login_timeout": LOGIN_TIMEOUT,
+        "login_retries": LOGIN_RETRIES,
+        "login_backoff": LOGIN_BACKOFF,
+    }
+
+
+def _merge_options(stored: dict, cli: dict, platform: str) -> dict:
+    """合并配置：CLI 显式值 > 存储 > 默认。"""
+    defaults = {
+        "base_url": DEFAULT_BASE_URL, "school_id": DEFAULT_SCHOOL_ID,
+        "interval": DEFAULT_INTERVAL, "step": DEFAULT_STEP,
+        "max_restarts": DEFAULT_MAX_RESTARTS, "timeout": DEFAULT_TIMEOUT,
+    }
+    result = dict(defaults)
+    for key in ("base_url", "school_id", "interval", "step", "max_restarts", "timeout"):
+        value = stored.get(key)
+        if value is not None:
+            result[key] = value
+    for key, value in cli.items():
+        if value is not None:
+            result[key] = value
+    return result
+
+
+def _cmd_account(args, console: RichConsole) -> int:
+    store = Store(args.state)
+    action = args.action
+    if action == "list":
+        accounts = store.all_accounts()
+        if not accounts:
+            console.print("[yellow]还没有配置任何账号。用 account add 添加。[/]")
+            return 0
+        table = console.print
+        from rich.table import Table
+        t = Table(title="已配置账号", header_style="bold cyan")
+        t.add_column("平台")
+        t.add_column("账号")
+        t.add_column("姓名")
+        t.add_column("站点")
+        for platform, info in sorted(accounts.items()):
+            t.add_row(platform, str(info.get("username", "")),
+                      str(info.get("name", "")), str(info.get("base_url", "")))
+        console.print(t)
+        return 0
+
+    if not args.platform:
+        console.print("[red]请指定 -p/--platform[/]")
         return 2
 
-    print(f"账号 {len(accounts)} 个（来源: {args.file}）")
-    whitelist = [name.strip() for name in args.whitelist.replace("，", ",").split(",") if name.strip()]
+    if action == "add":
+        if not args.username:
+            console.print("[red]add 需要 --username[/]")
+            return 2
+        password = args.password
+        if not password:
+            try:
+                password = getpass.getpass("密码（输入不回显）: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return 130
+        if not password:
+            console.print("[red]密码不能为空[/]")
+            return 2
+        account = Account(args.username, password, args.name)
+        options = {}
+        if getattr(args, "base_url", None):
+            options["base_url"] = args.base_url
+        if getattr(args, "school_id", None) is not None:
+            options["school_id"] = args.school_id
+        store.set_account(args.platform, account, options)
+        console.print(f"[green]已保存 {args.platform} 账号 {args.username}[/]")
+        return 0
 
-    state = ResumeState.load(args.state) if not args.no_resume else ResumeState(path=args.state)
-    options = StudyOptions(
-        base_url=args.base_url,
-        school_id=args.school_id,
-        heartbeat_interval=args.interval,
-        heartbeat_step=args.step,
-        max_restarts=args.max_restarts,
-    )
-    # 总进度条以账号总数为分母；每账号一条 tqdm 进度条，刷新间隔 1 秒。
-    console = Console(total=len(accounts), mininterval=1.0)
-    stop = threading.Event()
-    runner = Runner(
-        accounts=accounts,
-        options=options,
-        state=state,
-        console=console,
-        workers=args.workers,
-        whitelist=whitelist,
-        dry_run=args.dry_run,
-        stop_event=stop,
-    )
+    if action == "remove":
+        if store.remove_account(args.platform):
+            console.print(f"[green]已移除 {args.platform} 账号[/]")
+        else:
+            console.print(f"[yellow]{args.platform} 没有配置账号[/]")
+        return 0
+    return 2
 
-    try:
-        runner.run()
-    except KeyboardInterrupt:
-        # 兜底：runner.run() 内部已处理中断，这里仅防御极早期（如读表阶段）的中断。
-        stop.set()
-        console.notice("已中断")
-        return 130
-    if runner.invalid:
-        print(f"登录失败 {len(runner.invalid)} 个账号: "
-              + ", ".join(a.username for a in runner.invalid[:20]), file=sys.stderr)
-        if getattr(runner, "invalid_path", ""):
-            print(f"  已保存到 {runner.invalid_path}", file=sys.stderr)
+
+def _cmd_stats(args, console: RichConsole) -> int:
+    store = Store(args.state)
+    counts = store.status_counts(args.platform)
+    rows = store.results(args.platform)
+    latest = store.latest_run(args.platform)
+    print_stats(
+        console, counts, rows,
+        platform=args.platform or "",
+        run_id=latest.id if latest else 0,
+    )
     return 0
 
 
-__all__ = ["Console", "AccountLine", "build_parser", "main", "play_startup_animation"]
+def _cmd_run(args, console: RichConsole) -> int:
+    store = Store(args.state)
+    if store._load_error:
+        console.print(f"[yellow]警告: {store._load_error}[/]")
+    platform = args.platform
+    if platform not in platforms.available():
+        console.print(
+            f"[red]未知平台: {platform}[/]；已注册: {', '.join(platforms.available())}"
+        )
+        return 2
+
+    saved = store.get_account(platform)
+    if not saved:
+        console.print(
+            f"[red]{platform} 还没有配置账号。[/] 先运行：mooc account add -p {platform} "
+            "--username 学号 --password 密码"
+        )
+        return 2
+
+    account = Account(
+        username=str(saved.get("username", "")),
+        password=str(saved.get("password", "")),
+        name=str(saved.get("name", "")),
+    )
+    if not account.username or not account.password:
+        console.print("[red]账号配置不完整（缺 username/password）[/]")
+        return 2
+
+    options = _merge_options(saved, _options_from_args(args), platform)
+    if getattr(args, "no_resume", False):
+        store.clear_progress(platform)
+
+    from .models import PlatformAdapter
+    dummy = platforms.create(platform, account, options)
+    display_name = getattr(dummy, "display_name", platform)
+    dummy.close()
+    banner(console, display_name, account.username or account.name,
+           "试运行" if args.dry_run else "串行", args.state)
+
+    ui = Console(console)
+    engine = Engine(
+        platform=platform, account=account, options=options, store=store,
+        console=ui, dry_run=args.dry_run,
+        stop_event=threading.Event(),
+    )
+    try:
+        result = engine.run()
+    except KeyboardInterrupt:
+        ui.stop()
+        console.print("[yellow]已中断[/]")
+        return 130
+    except MoocError as exc:
+        ui.stop()
+        console.print(f"[red]运行失败: {exc}[/]")
+        return 1
+
+    counts = store.status_counts(platform)
+    stats_obj = result.get("stats") if result else None
+    total = stats_obj.nodes if stats_obj else 0  # nodes 已是总数，其余是子集
+    # 试运行不写库，直接用本次结果填充汇总，避免汇总空白
+    if not counts and result:
+        counts = {result.get("status", "unknown"): 1}
+    ui.summary(counts, total, args.state,
+               interrupted=engine.interrupted,
+               elapsed=result.get("elapsed", 0.0) if result else 0.0)
+
+    if result and result.get("status") == "bad-login":
+        console.print(f"[red]登录失败：{result.get('message', '')}[/]")
+        return 3
+    if result and result.get("status") == "failed":
+        return 1
+    return 0
+
+
+def _pause_at_end() -> None:
+    """双击启动时结束前停一下，避免终端窗口一闪而过。"""
+    try:
+        input("\n按回车键退出...")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def _ask(prompt: str, default: str = "") -> str:
+    """带默认值的交互式输入；EOF / Ctrl+C 向外抛出。"""
+    suffix = f"[{default}]" if default else ""
+    value = input(f"{prompt}{suffix}: ").strip()
+    return value or default
+
+
+def _pick_platform(console: RichConsole) -> str:
+    available = platforms.available()
+    if not available:
+        return "yinghua"
+    if len(available) == 1:
+        return available[0]
+    console.print("[bold cyan]请选择平台：[/]")
+    for index, name in enumerate(available, 1):
+        console.print(f"  {index}. {name}")
+    choice = _ask("输入序号", "1")
+    try:
+        idx = int(choice) - 1
+    except ValueError:
+        idx = 0
+    return available[idx] if 0 <= idx < len(available) else available[0]
+
+
+def _setup_wizard(store: Store, platform: str, console: RichConsole) -> None:
+    """首次双击：交互式引导填学号、姓名、密码，保存到数据文件。"""
+    console.print(f"\n[bold cyan]首次使用 — 配置 {platform} 账号[/]")
+    console.print("[dim]密码输入时不会显示在屏幕上。[/]\n")
+    while True:
+        username = _ask("学号 / 用户名")
+        password = ""
+        if username:
+            try:
+                password = getpass.getpass("密码: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                password = ""
+        name = _ask("姓名（可留空）")
+        if username and password:
+            break
+        console.print("[red]账号和密码不能为空，请重新输入。[/]")
+    store.set_account(platform, Account(username, password, name))
+    console.print(f"[green]账号已保存（{username}）。[/]")
+
+
+def _launcher_body(console: RichConsole) -> int:
+    """双击启动的实际流程：有账号直接刷，没有就先向导配置。"""
+    store = Store(DATA_FILE)
+    platform = _pick_platform(console)
+    saved = store.get_account(platform)
+    if not saved:
+        # 首次：引导填写账号并保存
+        _setup_wizard(store, platform, console)
+    else:
+        console.print(f"[dim]使用已配置账号：{saved.get('username', '')}[/]")
+
+    # 构造与 `mooc run` 等价的参数，复用同一套刷课逻辑
+    args = Namespace(
+        command="run", platform=platform, dry_run=False,
+        base_url=None, school_id=None, interval=None, step=None,
+        max_restarts=None, timeout=None, no_resume=False, state=DATA_FILE,
+    )
+    return _cmd_run(args, console)
+
+
+def _launcher(console: RichConsole) -> int:
+    """双击 exe（无命令行参数）时的入口。
+
+    关键：整个流程包在 try/finally 里，无论成功、报错、EOF、Ctrl+C，
+    结束前都暂停，保证窗口不会一闪而过。
+    """
+    console.print(f"[bold green]{DISPLAY_NAME} v{__version__}[/]")
+    code = 2
+    try:
+        code = _launcher_body(console)
+    except KeyboardInterrupt:
+        console.print("\n[yellow]已中断[/]")
+        code = 130
+    except (EOFError, OSError, ValueError, MoocError) as exc:
+        console.print(f"\n[red]运行失败: {exc}[/]")
+        code = 1
+    except Exception as exc:  # 双击启动时兜底：任何异常都不能让窗口闪退
+        console.print(f"\n[red]出错了: {type(exc).__name__}: {exc}[/]")
+        code = 1
+    finally:
+        _pause_at_end()
+    return code
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    setup_logging()
+    console = RichConsole()
+    if argv is None:
+        argv = sys.argv[1:]
+    # 无任何参数（双击启动）：进交互式启动器
+    if not argv:
+        return _launcher(console)
+    parser = build_parser()
+    # 给了参数但没给子命令（如 `mooc -d`）时前置 run。
+    # -V/--version 等特殊标志优先保留，不能被吞进 run 子命令。
+    first = argv[0] if argv else ""
+    if first in ("-V", "--version", "-h", "--help"):
+        pass
+    else:
+        known_commands = set(parser._subparsers._group_actions[0].choices) if parser._subparsers else set()
+        if first not in known_commands:
+            # 兼容 `account add` / `account list` 这类把 action 写在前面的用法
+            if first in ("account", "账号", "stats", "统计"):
+                pass
+            else:
+                argv = ["run", *argv]
+    args = parser.parse_args(argv)
+    try:
+        if args.command in ("account", "账号"):
+            return _cmd_account(args, console)
+        if args.command in ("stats", "统计"):
+            return _cmd_stats(args, console)
+        if args.command in ("run", "刷课"):
+            return _cmd_run(args, console)
+    except (OSError, ValueError) as exc:
+        console.print(f"[red]错误: {exc}[/]")
+        return 2
+    return 2
+
+
+__all__ = ["build_parser", "main"]

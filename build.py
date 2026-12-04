@@ -8,8 +8,8 @@
 依赖来自项目虚拟环境 .venv（PyInstaller 也装在其中）。
 产物：dist/mooc.exe —— 单文件，拷贝出去即可运行。
 
-注意：账号表 `账号密码.xlsx` 不会被打包（含隐私数据）。
-      把 exe 和账号表放在同一目录运行即可。
+账号通过 `mooc account add` 配置，存在数据文件 .mooc-data.json 里，
+不会打包进 exe；把 exe 和数据文件放在同一目录运行即可。
 """
 
 from __future__ import annotations
@@ -64,16 +64,16 @@ def build() -> None:
         "--distpath", str(DIST),
         "--workpath", str(BUILD),
         "--specpath", str(BUILD),
-        "--hidden-import", "openpyxl",
-        "--hidden-import", "tqdm",
         "--hidden-import", "requests",
+        "--hidden-import", "rich",
+        "--hidden-import", "mooc.platforms.yinghua",
         str(ROOT / "main.py"),
     ]
     print("运行:", " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=str(ROOT), check=True)
     exe = DIST / ("mooc.exe" if os.name == "nt" else "mooc")
     print(f"\n构建完成：{exe}")
-    print("把该 exe 与 账号密码.xlsx 放到同一目录，直接运行即可；目标机器不需要 Python。")
+    print("把该 exe 放到任意目录，双击即可：首次会弹出向导配置账号并自动刷课；目标机器不需要 Python。")
 
 
 if __name__ == "__main__":
